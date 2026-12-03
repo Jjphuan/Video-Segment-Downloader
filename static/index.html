@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Viewer</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0c0e13;
+      --bar: #141820;
+      --line: #2a3140;
+      --text: #e7edf6;
+      --muted: #8b95a8;
+      --field: #0d1118;
+      --accent: #4c7dff;
+      --accent-hover: #6b93ff;
+      --ok: #8fcaa8;
+      --warn: #e6c07b;
+      --error: #ff9b9b;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      height: 100%;
+      margin: 0;
+    }
+
+    body {
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+      color: var(--text);
+      font: 14px/1.4 "Segoe UI", system-ui, sans-serif;
+    }
+
+    .top {
+      flex: none;
+      background: var(--bar);
+      border-bottom: 1px solid var(--line);
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      padding: 10px 16px 8px;
+    }
+
+    .tabs {
+      display: flex;
+      gap: 6px;
+      flex: none;
+    }
+
+    .tabs button {
+      height: 34px;
+      padding: 0 12px;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--muted);
+      font: inherit;
+      font-weight: 650;
+      cursor: pointer;
+    }
+
+    .tabs button:hover { color: var(--text); }
+
+    .tabs button[aria-selected="true"] {
+      background: #243044;
+      color: white;
+    }
+
+    form {
+      display: flex;
+      flex: 1;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .field {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      height: 40px;
+      padding: 0 12px;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      background: var(--field);
+    }
+
+    .field svg {
+      flex: none;
+      width: 16px;
+      height: 16px;
+      stroke: var(--muted);
+    }
+
+    .field:focus-within {
+      border-color: #6d93ff;
+      box-shadow: 0 0 0 3px rgba(109, 147, 255, 0.25);
+    }
+
+    input {
+      flex: 1;
+      min-width: 0;
+      border: 0;
+      outline: 0;
+      background: transparent;
+      color: var(--text);
+      font: inherit;
+    }
+
+    input::placeholder { color: #667084; }
+
+    form button {
+      flex: none;
+      height: 40px;
+      padding: 0 16px;
+      border: 0;
+      border-radius: 999px;
+      background: var(--accent);
+      color: white;
+      font: inherit;
+      font-weight: 650;
+      cursor: pointer;
+    }
+
+    form button:hover { background: var(--accent-hover); }
+    form button:disabled { opacity: 0.6; cursor: progress; }
+
+    #status {
+      margin: 0;
+      padding: 0 16px 10px;
+      color: var(--muted);
+      font-size: 12px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    #status[data-kind="ok"] { color: var(--ok); }
+    #status[data-kind="warn"] { color: var(--warn); }
+    #status[data-kind="error"] { color: var(--error); }
+
+    main {
+      position: relative;
+      flex: 1;
+      min-height: 0;
+      background: #f4f6f8;
+    }
+
+    #empty {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      color: #5c677a;
+      background:
+        radial-gradient(circle at top, rgba(76, 125, 255, 0.08), transparent 42%),
+        #0c0e13;
+      text-align: center;
+    }
+
+    #empty p {
+      margin: 0;
+      max-width: 420px;
+      font-size: 15px;
+    }
+
+    #loading {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      place-items: center;
+      color: #5c677a;
+      background: #0c0e13;
+    }
+
+    iframe {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      border: 0;
+      background: white;
+    }
+
+    @media (max-width: 720px) {
+      header { flex-wrap: wrap; }
+      .tabs { width: 100%; overflow-x: auto; }
+      form { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <div class="top">
+    <header>
+      <nav id="tabs" class="tabs" aria-label="Sites"></nav>
+      <form id="search">
+        <label class="field">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="11" cy="11" r="6.25" stroke-width="1.8"/>
+            <path d="M16 16.5L20 20.5" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+          <input id="q" name="q" type="search" placeholder="Search" aria-label="Search" maxlength="200" autocomplete="off" />
+        </label>
+        <button type="submit" id="go">Search</button>
+      </form>
+    </header>
+    <p id="status" role="status">Loading the home page.</p>
+  </div>
+  <main>
+    <div id="empty" hidden>
+      <p></p>
+    </div>
+    <div id="loading" hidden>Loading page…</div>
+    <iframe
+      id="frame"
+      title="Results"
+      hidden
+      sandbox="allow-scripts allow-forms allow-popups allow-downloads"
+      referrerpolicy="no-referrer"
+    ></iframe>
+  </main>
+  <script id="site-data" type="application/json">__SITES_JSON__</script>
+  <script>
+    const sites = JSON.parse(document.getElementById("site-data").textContent);
+    const tabs = document.getElementById("tabs");
+    const form = document.getElementById("search");
+    const input = document.getElementById("q");
+    const button = document.getElementById("go");
+    const statusEl = document.getElementById("status");
+    const empty = document.getElementById("empty");
+    const emptyText = empty.querySelector("p");
+    const loading = document.getElementById("loading");
+    let frame = document.getElementById("frame");
+    let controller = null;
+    let active = sites.find((site) => site.enabled) || sites[0];
+
+    sites.forEach((site) => {
+      const tab = document.createElement("button");
+      tab.type = "button";
+      tab.textContent = site.name;
+      tab.dataset.id = site.id;
+      tab.setAttribute("aria-selected", site.id === active.id ? "true" : "false");
+      tab.addEventListener("click", () => selectSite(site));
+      tabs.appendChild(tab);
+    });
+
+    function setStatus(text, kind) {
+      statusEl.textContent = text;
+      statusEl.dataset.kind = kind || "";
+      statusEl.title = text;
+    }
+
+    function showHtml(html) {
+      const next = frame.cloneNode(false);
+      next.hidden = false;
+      next.srcdoc = html;
+      frame.replaceWith(next);
+      frame = next;
+    }
+
+    function selectSite(site) {
+      active = site;
+      input.value = "";
+      for (const tab of tabs.querySelectorAll("button")) {
+        tab.setAttribute("aria-selected", tab.dataset.id === site.id ? "true" : "false");
+      }
+      const next = new URL(location.href);
+      next.searchParams.set("site", site.id);
+      next.searchParams.delete("q");
+      history.replaceState(null, "", next);
+      openSite("");
+    }
+
+    async function openSite(query) {
+      if (controller) controller.abort();
+      const mine = new AbortController();
+      controller = mine;
+      const label = active.name;
+      if (!active.enabled) {
+        empty.hidden = false;
+        emptyText.textContent = label + " is not set up yet. Add its domain, home path, and search path when you are ready.";
+        loading.hidden = true;
+        frame.hidden = true;
+        setStatus(label + " · not set up", "");
+        button.disabled = false;
+        button.textContent = "Search";
+        return;
+      }
+      button.disabled = true;
+      button.textContent = "Loading";
+      empty.hidden = true;
+      frame.hidden = true;
+      loading.hidden = false;
+      const params = new URLSearchParams({ site: active.id, page: "1" });
+      if (query) params.set("q", query);
+      setStatus((query ? "Searching" : "Loading") + " " + label + (query ? " · " + query : ""), "");
+      try {
+        const res = await fetch("/api/open?" + params.toString(), {
+          method: "GET",
+          headers: { "X-Viewer": "document" },
+          signal: mine.signal,
+        });
+        const html = await res.text();
+        const upstream = res.headers.get("X-Upstream-Status") || String(res.status);
+        const kind = res.headers.get("X-Body-Kind") || "html";
+        showHtml(html);
+        loading.hidden = true;
+        const place = query ? "search · " + query : "home";
+        if (!res.ok || upstream === "0") {
+          const detail = new DOMParser().parseFromString(html, "text/html").querySelector("p");
+          setStatus(detail && detail.textContent ? detail.textContent : "Could not load", "error");
+        } else if (Number(upstream) >= 400) {
+          setStatus(upstream + " · " + label + " · " + place, "warn");
+        } else {
+          setStatus(upstream + " · " + kind + " · " + label + " · " + place, "ok");
+        }
+      } catch (err) {
+        if (err.name === "AbortError") return;
+        loading.hidden = true;
+        empty.hidden = false;
+        emptyText.textContent = err.message || "Could not load this tab.";
+        frame.hidden = true;
+        setStatus(err.message || "Could not load", "error");
+      } finally {
+        if (controller === mine) {
+          button.disabled = false;
+          button.textContent = "Search";
+        }
+      }
+    }
+
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const query = input.value.trim();
+      const next = new URL(location.href);
+      next.searchParams.set("site", active.id);
+      if (query) next.searchParams.set("q", query);
+      else next.searchParams.delete("q");
+      history.replaceState(null, "", next);
+      openSite(query);
+    });
+
+    const initial = new URLSearchParams(location.search);
+    const requested = sites.find((site) => site.id === initial.get("site"));
+    if (requested) {
+      active = requested;
+      for (const tab of tabs.querySelectorAll("button")) {
+        tab.setAttribute("aria-selected", tab.dataset.id === active.id ? "true" : "false");
+      }
+    }
+    const initialQuery = initial.get("q") || "";
+    if (initialQuery) input.value = initialQuery;
+    openSite(initialQuery);
+  </script>
+</body>
+</html>
