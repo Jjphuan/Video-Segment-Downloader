@@ -182,6 +182,45 @@
       background: #0c0e13;
     }
 
+    #downloads-panel {
+      position: absolute;
+      inset: 0;
+      z-index: 2;
+      overflow: auto;
+      background: #f4f6f8;
+      color: #1c2430;
+    }
+
+    #downloads-panel[hidden] { display: none; }
+
+    .dl-head {
+      position: sticky;
+      top: 0;
+      z-index: 1;
+      padding: 12px 14px;
+      background: #fff;
+      border-bottom: 1px solid #e3e6ec;
+      font-weight: 650;
+    }
+
+    .dl-body { max-width: 860px; margin: 0 auto; padding: 8px 14px 24px; }
+    .dl-body h2 { margin: 16px 0 8px; font-size: 13px; }
+    .dl-note { margin: 8px 0 0; color: #5c677a; font-size: 12px; }
+    #downloads-panel ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+    #downloads-panel li {
+      background: #fff;
+      border: 1px solid #e3e6ec;
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    #downloads-panel li.empty { color: #6b7280; background: transparent; border-style: dashed; }
+    #downloads-panel .row { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+    #downloads-panel .row strong { font-size: 13px; }
+    #downloads-panel .row span { color: #3c4658; font-size: 12px; font-weight: 650; white-space: nowrap; }
+    #downloads-panel .bar { height: 8px; margin-top: 8px; border-radius: 999px; background: #e8ebf0; overflow: hidden; }
+    #downloads-panel .bar i { display: block; height: 100%; background: #d97706; }
+    #downloads-panel .path { margin: 6px 0 0; color: #5c677a; font-size: 12px; word-break: break-all; }
+
     iframe {
       position: absolute;
       inset: 0;
@@ -220,6 +259,20 @@
       <p></p>
     </div>
     <div id="loading" hidden>Loading page…</div>
+    <section id="downloads-panel" hidden>
+      <div class="dl-head" id="download-summary">Downloads</div>
+      <div class="dl-body">
+        <p class="dl-note">Up to 3 at once. A failed download retries 3 times.</p>
+        <h2>Downloading</h2>
+        <ul id="dl-running"></ul>
+        <h2>Queued</h2>
+        <ul id="dl-queued"></ul>
+        <h2>Completed</h2>
+        <ul id="dl-done"></ul>
+        <h2>Failed</h2>
+        <ul id="dl-failed"></ul>
+      </div>
+    </section>
     <iframe
       id="frame"
       title="Results"
@@ -241,6 +294,8 @@
     const loading = document.getElementById("loading");
     let frame = document.getElementById("frame");
     let controller = null;
+    let downloadTimer = 0;
+    const downloadsPanel = document.getElementById("downloads-panel");
     let active = sites.find((site) => site.enabled) || sites[0];
 
     sites.forEach((site) => {
@@ -252,6 +307,14 @@
       tab.addEventListener("click", () => selectSite(site));
       tabs.appendChild(tab);
     });
+
+    const downloadsTab = document.createElement("button");
+    downloadsTab.type = "button";
+    downloadsTab.id = "downloads-tab";
+    downloadsTab.textContent = "Downloads";
+    downloadsTab.setAttribute("aria-selected", "false");
+    downloadsTab.addEventListener("click", () => openDownloads());
+    tabs.appendChild(downloadsTab);
 
     function setStatus(text, kind) {
       statusEl.textContent = text;
@@ -267,12 +330,17 @@
       frame = next;
     }
 
+    function markTabs(downloads) {
+      for (const tab of tabs.querySelectorAll("button")) {
+        const on = downloads ? tab.id === "downloads-tab" : tab.dataset.id === active.id;
+        tab.setAttribute("aria-selected", on ? "true" : "false");
+      }
+    }
+
     function selectSite(site) {
       active = site;
       input.value = "";
-      for (const tab of tabs.querySelectorAll("button")) {
-        tab.setAttribute("aria-selected", tab.dataset.id === site.id ? "true" : "false");
-      }
+      markTabs(false);
       const next = new URL(location.href);
       next.searchParams.set("site", site.id);
       next.searchParams.delete("q");
@@ -284,17 +352,21 @@
       if (controller) controller.abort();
       const mine = new AbortController();
       controller = mine;
+      hideDownloads();
       const label = active.name;
       if (!active.enabled) {
         empty.hidden = false;
         emptyText.textContent = label + " is not set up yet. Add its domain, home path, and search path when you are ready.";
         loading.hidden = true;
         frame.hidden = true;
+        hideDownloads();
         setStatus(label + " · not set up", "");
         button.disabled = false;
         button.textContent = "Search";
         return;
       }
+      hideDownloads();
+      markTabs(false);
       button.disabled = true;
       button.textContent = "Loading";
       empty.hidden = true;
@@ -310,6 +382,7 @@
           signal: mine.signal,
         });
         const html = await res.text();
+        if (controller !== mine) return;
         const upstream = res.headers.get("X-Upstream-Status") || String(res.status);
         const kind = res.headers.get("X-Body-Kind") || "html";
         showHtml(html);
@@ -336,6 +409,104 @@
           button.textContent = "Search";
         }
       }
+    }
+
+    function hideDownloads() {
+      if (downloadTimer) clearTimeout(downloadTimer);
+      downloadTimer = 0;
+      downloadsPanel.hidden = true;
+    }
+
+    function jobLabel(job) {
+      const retry = job.retries ? " · retry " + job.retries + " of " + (job.retry_limit || 3) : "";
+      if (job.status === "running") {
+        if (job.phase === "combining") return "Combining" + retry;
+        if (job.total) return job.percent + "% · " + job.done + " / " + job.total + retry;
+        return "Starting" + retry;
+      }
+      if (job.status === "queued") return "Waiting" + retry;
+      if (job.status === "done") return "Saved";
+      return "Failed";
+    }
+
+    function fillDownloadList(id, jobs, emptyText) {
+      const list = document.getElementById(id);
+      list.replaceChildren();
+      if (!jobs.length) {
+        const item = document.createElement("li");
+        item.className = "empty";
+        item.textContent = emptyText;
+        list.appendChild(item);
+        return;
+      }
+      jobs.forEach((job) => {
+        const item = document.createElement("li");
+        const row = document.createElement("div");
+        row.className = "row";
+        const name = document.createElement("strong");
+        name.textContent = job.slug;
+        const state = document.createElement("span");
+        state.textContent = jobLabel(job);
+        row.append(name, state);
+        item.appendChild(row);
+        if (job.status === "running" || job.status === "done") {
+          const bar = document.createElement("div");
+          bar.className = "bar";
+          const fill = document.createElement("i");
+          fill.style.width = (job.percent || 0) + "%";
+          bar.appendChild(fill);
+          item.appendChild(bar);
+        }
+        const note = job.status === "done" ? (job.output || "") : (job.detail || "");
+        if (note) {
+          const line = document.createElement("p");
+          line.className = "path";
+          line.textContent = note;
+          item.appendChild(line);
+        }
+        list.appendChild(item);
+      });
+    }
+
+    async function paintDownloadPage() {
+      try {
+        const res = await fetch("/api/downloads");
+        const data = await res.json();
+        const jobs = data.jobs || [];
+        document.getElementById("download-summary").textContent =
+          "Downloading " + (data.running || 0) + " of " + (data.limit || 3) + " · Queued " + (data.queued || 0);
+        fillDownloadList("dl-running", jobs.filter((job) => job.status === "running"), "Nothing downloading");
+        fillDownloadList("dl-queued", jobs.filter((job) => job.status === "queued"), "Nothing queued");
+        const done = jobs.filter((job) => job.status === "done").sort((a, b) => (b.finished || 0) - (a.finished || 0));
+        fillDownloadList("dl-done", done, "Nothing completed");
+        fillDownloadList("dl-failed", jobs.filter((job) => job.status === "failed"), "Nothing failed");
+        setStatus("Downloads", "ok");
+      } catch (err) {
+        document.getElementById("download-summary").textContent = "Could not read downloads";
+        setStatus(err.message || "Could not read downloads", "error");
+      }
+    }
+
+    function watchDownloads() {
+      if (downloadsPanel.hidden) return;
+      paintDownloadPage().finally(() => {
+        if (!downloadsPanel.hidden) downloadTimer = setTimeout(watchDownloads, 1000);
+      });
+    }
+
+    function openDownloads() {
+      if (controller) controller.abort();
+      controller = null;
+      markTabs(true);
+      button.disabled = false;
+      button.textContent = "Search";
+      empty.hidden = true;
+      loading.hidden = true;
+      frame.hidden = true;
+      downloadsPanel.hidden = false;
+      setStatus("Downloads", "");
+      if (downloadTimer) clearTimeout(downloadTimer);
+      watchDownloads();
     }
 
     form.addEventListener("submit", (event) => {
