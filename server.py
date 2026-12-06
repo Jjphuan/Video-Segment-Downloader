@@ -4,9 +4,11 @@ Local viewer for the configured sites.
 
     python server.py
 
-Set MISSAV_DOMAIN (or put it in a .env file next to this script). The home
-page loads {MISSAV_DOMAIN}/dm247/cn. Search loads {MISSAV_DOMAIN}/cn/search/{query}.
-Every upstream GET sends that site's root as Origin and Referer.
+Set MISSAV_DOMAIN or JABLE_DOMAIN (or put them in a .env file next to this
+script). Missav home is {MISSAV_DOMAIN}/dm247/cn and search is
+{MISSAV_DOMAIN}/cn/search/{query}. Jable home is {JABLE_DOMAIN}/ and search is
+{JABLE_DOMAIN}/search/?q={query}. Every upstream GET sends that site's root
+as Origin and Referer.
 
 Requires: pip install requests
 """
@@ -20,9 +22,11 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -31,6 +35,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse, urlunparse
 
 INDEX_PATH = Path(__file__).with_name("static") / "index.html"
+FAVICON_PATH = Path(__file__).with_name("static") / "favicon.svg"
 ENV_PATH = Path(__file__).with_name(".env")
 DOWNLOAD_DIR = Path(__file__).with_name("downloads")
 HLS_SCRIPT = Path(__file__).with_name("download_hls.py")
@@ -52,6 +57,13 @@ UA = (
     "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
 )
 REDIRECTS = {301, 302, 303, 307, 308}
+_DOH_CACHE = {}
+_DOH_LOCK = threading.Lock()
+_DOH_TTL = 300
+_DOH_ENDPOINTS = (
+    "https://cloudflare-dns.com/dns-query?name={host}&type=A",
+    "https://dns.google/resolve?name={host}&type=A",
+)
 
 
 def read_env_file() -> None:
@@ -87,6 +99,7 @@ read_env_file()
 def build_sites():
     """One entry per top-bar tab. Later tabs only need these fields filled in."""
     missav = root_domain(os.environ.get("MISSAV_DOMAIN", "https://missav.live"))
+    jable = root_domain(os.environ.get("JABLE_DOMAIN", "https://jable.tv"))
     return [
         {
             "id": "missav",
@@ -94,15 +107,19 @@ def build_sites():
             "domain": missav,
             "home": "/dm247/cn",
             "search": "/cn/search/{query}",
+            "watch": "/cn/{slug}",
             "enabled": bool(missav),
         },
         {
-            "id": "example-2",
-            "name": "Example 2",
-            "domain": "",
+            "id": "jable",
+            "name": "JABLE",
+            "domain": jable,
             "home": "/",
-            "search": "/search/{query}",
-            "enabled": False,
+            "search": "/search/?q={query}",
+            "watch": "/videos/{slug}/",
+            "page_style": "path",
+            "page_size": 24,
+            "enabled": bool(jable),
         },
         {
             "id": "example-3",
@@ -137,6 +154,33 @@ def public_sites():
     return [{"id": site["id"], "name": site["name"], "enabled": site["enabled"]} for site in SITES]
 
 
+def site_for_domain(domain: str):
+    domain = (domain or "").rstrip("/")
+    for site in SITES:
+        if (site.get("domain") or "").rstrip("/") == domain:
+            return site
+    return None
+
+
+def site_page_size(site) -> int:
+    try:
+        size = int((site or {}).get("page_size") or PAGE_SIZE)
+    except (TypeError, ValueError):
+        size = PAGE_SIZE
+    return max(1, min(size, 40))
+
+
+def watch_page_url(site_domain: str, slug: str) -> str:
+    """Video page for this site. Missav stays on /cn/{slug}."""
+    root = (site_domain or "").rstrip("/")
+    entry = site_for_domain(root)
+    template = (entry or {}).get("watch") or "/cn/{slug}"
+    path = template.replace("{slug}", quote(slug, safe="-_."))
+    if not path.startswith("/"):
+        path = "/" + path
+    return root + path
+
+
 def site_page_url(site, query: str, page: int) -> str:
     """Home is {domain}{home}. Search is {domain}{search} with the query filled in."""
     root = site["domain"].rstrip("/")
@@ -148,7 +192,10 @@ def site_page_url(site, query: str, page: int) -> str:
         path = "/" + path
     url = root + path
     if page > 1:
-        url = with_page(url, page)
+        if site.get("page_style") == "path":
+            url = with_path_page(url, page)
+        else:
+            url = with_page(url, page)
     return url
 
 _SCRIPT_RE = re.compile(r"<script\b[^>]*>.*?</script\s*>", re.I | re.S)
@@ -427,17 +474,88 @@ def page_number(url: str) -> int:
     return int(raw) if raw.isdigit() and int(raw) > 0 else 1
 
 
+def _strip_path_page(path: str) -> str:
+    path = path or "/"
+    path = re.sub(r"/(\d+)/?$", "/", path)
+    if not path.endswith("/"):
+        path += "/"
+    return path
+
+
+def path_page_number(url: str) -> int:
+    match = re.search(r"/(\d+)/?$", urlparse(url).path or "/")
+    if not match:
+        return 1
+    number = int(match.group(1))
+    return number if number > 0 else 1
+
+
+def with_path_page(url: str, number: int) -> str:
+    """Page 2 of /latest-updates/ is /latest-updates/2/. The query string stays."""
+    parts = urlparse(url)
+    path = _strip_path_page(parts.path)
+    if number > 1:
+        path += str(number) + "/"
+    return urlunparse((parts.scheme, parts.netloc, path, parts.params, parts.query, ""))
+
+
+def uses_path_pages(site_domain: str) -> bool:
+    entry = site_for_domain(site_domain)
+    return bool(entry and entry.get("page_style") == "path")
+
+
+def list_page_number(url: str, site_domain: str) -> int:
+    if uses_path_pages(site_domain):
+        return path_page_number(url)
+    return page_number(url)
+
+
+def list_with_page(url: str, number: int, site_domain: str) -> str:
+    if uses_path_pages(site_domain):
+        return with_path_page(url, number)
+    return with_page(url, number)
+
+
+def max_path_page(url: str, text: str) -> int:
+    parts = urlparse(url)
+    base = _strip_path_page(parts.path)
+    numbers = [path_page_number(url)]
+    for raw in re.findall(r'href="([^"]+)"', text, re.I):
+        href = html.unescape(raw).split("#", 1)[0]
+        if href.startswith("http"):
+            other = urlparse(href)
+            if other.netloc and other.netloc.lower() != (parts.netloc or "").lower():
+                continue
+            path = other.path
+        elif href.startswith("/"):
+            path = href.split("?", 1)[0]
+        else:
+            continue
+        if _strip_path_page(path) != base:
+            continue
+        match = re.search(r"/(\d+)/?$", path)
+        if match:
+            numbers.append(int(match.group(1)))
+    return max(numbers) if numbers else 1
+
+
+def max_list_page(url: str, text: str, site_domain: str) -> int:
+    if uses_path_pages(site_domain):
+        return max_path_page(url, text)
+    return max_result_page(url, text)
+
+
 def max_result_page(url: str, text: str) -> int:
     numbers = [int(n) for n in re.findall(r"[?&](?:amp;)?page=(\d+)", text)]
     numbers.append(page_number(url))
     return max(numbers) if numbers else 1
 
 
-def is_result_list(url: str, text: str) -> bool:
+def is_result_list(url: str, text: str, site: str = "") -> bool:
     """A listing page, including the home page. A single video URL is not one."""
     if video_slug(url):
         return False
-    return len(extract_cards(text)) >= 2
+    return len(cards_for_page(text, site)) >= 2
 
 
 _ACTRESS_UL_RE = re.compile(
@@ -524,7 +642,199 @@ def extract_cards(text: str):
     return items[:PAGE_SIZE]
 
 
+def _plain_text(fragment: str) -> str:
+    return html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", fragment or ""))).strip()
+
+
+def _abs_site_url(href: str, site: str) -> str:
+    href = html.unescape(href or "").strip()
+    root = (site or "").rstrip("/")
+    if href.startswith("//"):
+        return "https:" + href
+    if href.startswith("/"):
+        return root + href
+    return href
+
+
+_JABLE_IMG_RE = re.compile(
+    r'(?P<attr>data-src|\bsrc)="(?P<url>https?://[^"]+\.(?:jpg|jpeg|png|webp)(?:\?[^"]*)?)"',
+    re.I,
+)
+
+
+def _jable_cover_url(window: str) -> str:
+    """Prefer the lazy-load cover. src is often a blank placeholder."""
+    found = []
+    for match in _JABLE_IMG_RE.finditer(window or ""):
+        url = html.unescape(match.group("url"))
+        found.append((match.group("attr").lower(), url))
+    for attr, url in found:
+        if attr == "data-src" and "placeholder" not in url.lower():
+            return url
+    for _attr, url in found:
+        if "placeholder" not in url.lower():
+            return url
+    return found[0][1] if found else ""
+
+
+def extract_jable_cards(text: str, site: str, limit: int) -> list:
+    """Cards inside .video-img-box. Ads and tag links are not videos."""
+    root = (site or "").rstrip("/")
+    host = urlparse(root).netloc.lower()
+    items = []
+    seen = set()
+    parts = re.split(r'<div class="video-img-box\b', text or "", flags=re.I)[1:]
+    for part in parts:
+        window = part[:12000]
+        href_match = re.search(r'href="([^"]*?/videos/[^"]+)"', window, re.I)
+        if not href_match:
+            continue
+        href = _abs_site_url(href_match.group(1), root)
+        parsed = urlparse(href)
+        if host and parsed.netloc.lower() != host:
+            continue
+        slug_match = re.search(r"/videos/([^/?#]+)/?", parsed.path, re.I)
+        if not slug_match:
+            continue
+        slug = unquote(slug_match.group(1)).strip()
+        if "-" not in slug or not SLUG_RE.fullmatch(slug) or slug.lower() in seen:
+            continue
+        image = _jable_cover_url(window)
+        if not image:
+            continue
+        title_match = re.search(
+            r'<h6\b[^>]*class="[^"]*\btitle\b[^"]*"[^>]*>(.*?)</h6>',
+            window,
+            re.I | re.S,
+        )
+        title = _plain_text(title_match.group(1)) if title_match else ""
+        label = re.search(
+            r'class="label"[^>]*>\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*<',
+            window,
+            re.I,
+        )
+        preview_match = re.search(
+            r'(?:data-preview|data-src)="(https?://[^"]+\.mp4[^"]*)"',
+            window,
+            re.I,
+        )
+        seen.add(slug.lower())
+        items.append({
+            "href": href.split("#", 1)[0],
+            "img": image,
+            "title": title or slug,
+            "slug": slug,
+            "meta": label.group(1) if label else "",
+            "preview": html.unescape(preview_match.group(1)) if preview_match else "",
+        })
+        if len(items) >= limit:
+            break
+    return items
+
+
+def cards_for_page(text: str, site: str) -> list:
+    entry = site_for_domain(site)
+    if entry and entry.get("id") == "jable":
+        return extract_jable_cards(text, site, site_page_size(entry))
+    return extract_cards(text)
+
+
+_JABLE_NAV_TITLES = {"選片", "衣著", "身材", "交合", "玩法", "劇情", "角色", "地點", "雜項"}
+
+
+def _heading_before(text: str, pos: int) -> str:
+    window = text[max(0, pos - 900):pos]
+    found = list(re.finditer(r"<h[2-4]\b[^>]*>(.*?)</h[2-4]>", window, re.I | re.S))
+    if not found:
+        return ""
+    title = _plain_text(found[-1].group(1))
+    if not title or len(title) > 32 or title in _JABLE_NAV_TITLES:
+        return ""
+    return title
+
+
+def extract_jable_home(text: str, site: str) -> list:
+    """Video rows already on the home page. Each 更多 link opens that list."""
+    sections = []
+    matches = list(re.finditer(
+        r'<a\b[^>]*href="([^"]+)"[^>]*>\s*更多(?:\s|<)',
+        text or "",
+        re.I,
+    ))
+    used = set()
+    for index, match in enumerate(matches):
+        href = _abs_site_url(match.group(1), site)
+        parsed = urlparse(href)
+        root_host = urlparse((site or "").rstrip("/")).netloc.lower()
+        if root_host and parsed.netloc.lower() not in ("", root_host):
+            continue
+        path = parsed.path or "/"
+        if path.rstrip("/") in ("/categories", "/tags", "/models"):
+            continue
+        end = matches[index + 1].start() if index + 1 < len(matches) else match.end() + 25000
+        after = text[match.end():end]
+        before = text[max(0, match.start() - 20000):match.start()]
+        cards = extract_jable_cards(after, site, 12)
+        if len(cards) < 2:
+            cards = extract_jable_cards(before, site, 12)
+        if len(cards) < 2:
+            continue
+        key = tuple(item["slug"].lower() for item in cards[:3])
+        if key in used:
+            continue
+        used.add(key)
+        title = _heading_before(text, match.start())
+        if not title:
+            title = path.strip("/").replace("-", " ") or "Videos"
+        sections.append({
+            "title": title,
+            "items": cards,
+            "more_href": href.split("#", 1)[0],
+        })
+        if len(sections) >= 6:
+            break
+    return sections
+
+
+def jable_related(text: str, site: str, slug: str) -> list:
+    match = re.search(r"<h2\b[^>]*>[^<]*猜你喜歡[^<]*</h2>", text or "", re.I)
+    if not match:
+        return []
+    body = text[match.end():match.end() + 40000]
+    nxt = re.search(r"<h2\b", body, re.I)
+    if nxt:
+        body = body[:nxt.start()]
+    current = (slug or "").lower()
+    return [item for item in extract_jable_cards(body, site, 16) if item["slug"].lower() != current]
+
+
+def extract_jable_facts(text: str, site: str) -> list:
+    """Tag links under the video title, not the header tag cloud."""
+    mark = text.find("<h4")
+    if mark < 0:
+        return []
+    window = text[mark:mark + 12000]
+    items = []
+    seen = set()
+    for match in re.finditer(r'<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>', window, re.I | re.S):
+        href = _abs_site_url(match.group(1), site)
+        path = urlparse(href).path.lower()
+        if "/tags/" not in path and "/categories/" not in path:
+            continue
+        label = _plain_text(match.group(2))
+        if not label or len(label) > 24 or label in seen:
+            continue
+        seen.add(label)
+        items.append({"text": label, "href": href.split("#", 1)[0]})
+        if len(items) >= 24:
+            break
+    if not items:
+        return []
+    return [{"label": "標籤", "items": items}]
+
+
 _VIDEO_PATH_RE = re.compile(r"/(?:dm\d+/)?cn/([^/]+)/?$", re.I)
+_JABLE_VIDEO_PATH_RE = re.compile(r"/videos/([^/]+)/?$", re.I)
 _PACKER_RE = re.compile(
     r"\}\(\s*'((?:\\'|[^'])*)'\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*'((?:\\'|[^'])*)'\.split\('\|'\)"
 )
@@ -532,8 +842,9 @@ _M3U8_RE = re.compile(r"https?://[^\\'\"\s>]+\.m3u8[^\\'\"\s>]*", re.I)
 
 
 def video_slug(url: str) -> str:
-    """Slug from /cn/{title} or /dm{number}/cn/{title}."""
-    match = _VIDEO_PATH_RE.search(unquote(urlparse(url).path))
+    """Slug from /cn/{title}, /dm{number}/cn/{title}, or /videos/{slug}/."""
+    path = unquote(urlparse(url).path)
+    match = _VIDEO_PATH_RE.search(path) or _JABLE_VIDEO_PATH_RE.search(path)
     if not match:
         return ""
     slug = match.group(1).strip()
@@ -625,38 +936,61 @@ def site_id_for_domain(domain: str) -> str:
     return ""
 
 
+def split_card_meta(meta: str):
+    """Duration stays on the thumbnail. Any other note stays under the title."""
+    text = re.sub(r"\s+", " ", meta or "").strip()
+    if not text:
+        return "", ""
+    clock = ""
+    flags = []
+    for bit in (part.strip() for part in text.split("·")):
+        if bit and not clock and re.fullmatch(r"\d{1,3}:\d{2}(?::\d{2})?", bit):
+            clock = bit
+        elif bit:
+            flags.append(bit)
+    return clock, " · ".join(flags)
+
+
 def render_result_cards(items, viewer_origin: str, token: str, site: str) -> str:
     rows = []
     for item in items:
         slug = item["slug"]
         selectable = bool(SLUG_RE.fullmatch(slug or ""))
-        if selectable:
-            watch = f"{site.rstrip('/')}/cn/{quote(slug, safe='-_.')}"
+        entry = site_for_domain(site)
+        if entry and entry.get("id") == "jable":
+            watch = item.get("href") or (watch_page_url(site, slug) if selectable else "")
+        elif selectable:
+            watch = watch_page_url(site, slug)
         else:
             watch = item.get("href") or ""
         href = to_proxy(watch, watch, viewer_origin, token, site) if watch else ""
-        preview_url = f"https://d.surrit.com/{quote(slug, safe='-_.')}/preview.mp4"
-        preview = to_proxy(preview_url, preview_url, viewer_origin, token, site)
+        preview_url = item.get("preview") or ""
+        if not preview_url and (not entry or entry.get("id") != "jable"):
+            preview_url = f"https://d.surrit.com/{quote(slug, safe='-_.')}/preview.mp4"
+        preview = to_proxy(preview_url, preview_url, viewer_origin, token, site) if preview_url else ""
         image = ""
         if item.get("img"):
             src = to_proxy(item["img"], item["img"], viewer_origin, token, site)
             image = f'<img alt="" src="{html.escape(src, quote=True)}">'
         title = html.escape(item.get("title") or slug)
-        meta = f'<span class="meta">{html.escape(item["meta"])}</span>' if item.get("meta") else ""
-        pick = '<button type="button" class="pick">Select</button>' if selectable else ""
-        view = f'<a class="view" href="{html.escape(href, quote=True)}">View</a>' if href else ""
-        rows.append(
-            "<li class=\"card\" data-slug=\"{slug}\" data-preview=\"{preview}\">"
+        clock, flag = split_card_meta(item.get("meta") or "")
+        duration = f'<span class="time">{html.escape(clock)}</span>' if clock else ""
+        meta = f'<span class="meta">{html.escape(flag)}</span>' if flag else ""
+        pick = '<button type="button" class="pick" aria-pressed="false" aria-label="Select"></button>' if selectable else ""
+        inner = (
             "<span class=\"thumb\">{image}<video muted loop playsinline preload=\"none\"></video>"
-            "<span class=\"badge\" hidden></span></span>"
+            "{duration}<span class=\"badge\" hidden></span></span>"
             "<span class=\"title\">{title}</span>{meta}"
-            "<span class=\"actions\">{view}{pick}</span></li>".format(
+        ).format(image=image, duration=duration, title=title, meta=meta)
+        if href:
+            body = f'<a class="view" href="{html.escape(href, quote=True)}">{inner}</a>'
+        else:
+            body = f'<div class="view">{inner}</div>'
+        rows.append(
+            "<li class=\"card\" data-slug=\"{slug}\" data-preview=\"{preview}\">{body}{pick}</li>".format(
                 slug=html.escape(slug, quote=True),
                 preview=html.escape(preview, quote=True),
-                image=image,
-                title=title,
-                meta=meta,
-                view=view,
+                body=body,
                 pick=pick,
             )
         )
@@ -665,11 +999,13 @@ def render_result_cards(items, viewer_origin: str, token: str, site: str) -> str
 
 def render_ordered_list(items, page_url: str, source_html: str, viewer_origin: str, token: str, site: str, people=None, sections=None) -> str:
     people = people or []
-    current = page_number(page_url)
-    found = max_result_page(page_url, source_html)
+    entry = site_for_domain(site)
+    page_cap = site_page_size(entry)
+    current = list_page_number(page_url, site)
+    found = max_list_page(page_url, source_html, site)
     if found > current:
         last = min(found, MAX_LIST_PAGES)
-    elif len(items) >= PAGE_SIZE and current < MAX_LIST_PAGES:
+    elif len(items) >= page_cap and current < MAX_LIST_PAGES and not sections:
         # The home page still accepts ?page= even when the HTML has no page links.
         last = current + 1
     else:
@@ -696,7 +1032,7 @@ def render_ordered_list(items, page_url: str, source_html: str, viewer_origin: s
     cards_html = render_result_cards(items, viewer_origin, token, site)
 
     def page_anchor(number, label):
-        target = with_page(page_url, number)
+        target = list_with_page(page_url, number, site)
         href = to_proxy(target, target, viewer_origin, token, site)
         return f'<a class="page" href="{html.escape(href, quote=True)}">{html.escape(label)}</a>'
 
@@ -707,9 +1043,12 @@ def render_ordered_list(items, page_url: str, source_html: str, viewer_origin: s
         nav.append(f'<span class="here">Page {current}</span>')
         if last > current:
             nav.append(page_anchor(current + 1, "Next"))
-        summary = f"Page {current} · {len(items)} results"
+        summary = f"{len(items)} videos · page {current}"
+    elif sections:
+        summary = "Home"
     else:
         summary = f"{len(people)} results"
+    nav_html = "".join(nav)
     site_id = site_id_for_domain(site)
     batch = ""
     if (items or sections) and site_id:
@@ -723,8 +1062,12 @@ def render_ordered_list(items, page_url: str, source_html: str, viewer_origin: s
         if not block_cards:
             continue
         more = ""
+        more_href = section.get("more_href") or ""
+        if more_href:
+            proxied = to_proxy(more_href, more_href, viewer_origin, token, site)
+            more = f'<a class="more" href="{html.escape(proxied, quote=True)}">More</a>'
         recomm = section.get("recomm") or ""
-        if recomm and site_id and _RECOMM_ID_RE.fullmatch(recomm):
+        if not more and recomm and site_id and _RECOMM_ID_RE.fullmatch(recomm):
             more_count = max(1, min(int(section.get("more") or 8), 24))
             more = (
                 f'<button type="button" class="more" data-recomm="{html.escape(recomm, quote=True)}" '
@@ -736,25 +1079,33 @@ def render_ordered_list(items, page_url: str, source_html: str, viewer_origin: s
             f'<ol>{block_cards}</ol>{more}</section>'
         )
     sections_html = "".join(section_blocks)
+    pager = f'<footer class="pager"><nav>{nav_html}</nav></footer>' if nav else ""
     return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><style>
-body {{ margin: 0; background: #f4f6f8; color: #1c2430; font: 12px/1.35 "Segoe UI", sans-serif; }}
-header {{
-  position: sticky; top: 0; z-index: 2; display: flex; gap: 12px; align-items: center;
-  background: #fff; border-bottom: 1px solid #e3e6ec; padding: 10px 12px; font-weight: 650; font-size: 13px;
+body {{ margin: 0; background: #0c0e13; color: #e7edf6; font: 12px/1.35 "Segoe UI", sans-serif; }}
+header, footer.pager {{
+  display: flex; gap: 12px; align-items: center; justify-content: space-between;
+  padding: 10px 36px; font-weight: 650; font-size: 13px;
 }}
+header {{
+  position: sticky; top: 0; z-index: 3;
+  background: rgba(12, 14, 19, 0.92); border-bottom: 1px solid #2a3140;
+  backdrop-filter: blur(10px);
+}}
+footer.pager {{ justify-content: center; padding-bottom: 22px; }}
 nav {{ display: flex; gap: 8px; align-items: center; font-weight: 550; }}
 a.page, .here {{
-  border: 1px solid #d5dbe3; border-radius: 999px; padding: 3px 10px; text-decoration: none; color: inherit;
+  border: 1px solid #2a3140; border-radius: 4px; padding: 4px 12px; text-decoration: none; color: inherit;
 }}
-a.page:hover {{ border-color: #4c7dff; color: #2450c8; }}
+a.page:hover {{ border-color: #6b93ff; color: #d6e2ff; }}
+.here {{ background: #243044; }}
 ol {{
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
+  gap: 28px 36px;
   list-style: none;
   margin: 0;
-  padding: 10px;
+  padding: 20px 36px;
 }}
 @media (min-width: 700px) {{
   ol {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }}
@@ -762,48 +1113,59 @@ ol {{
 @media (min-width: 1100px) {{
   ol {{ grid-template-columns: repeat(4, minmax(0, 1fr)); }}
 }}
-ol .card {{
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 6px;
-  min-width: 0;
-  background: #fff;
-  border: 2px solid #e3e6ec;
-  border-radius: 10px;
-  padding: 6px;
+ol .card {{ position: relative; min-width: 0; }}
+a.view, .view {{
+  display: flex; flex-direction: column; gap: 6px; min-width: 0;
+  color: inherit; text-decoration: none;
 }}
-ol .card.selected {{ border-color: #d97706; background: #fff7ed; }}
-.thumb {{ position: relative; width: 100%; aspect-ratio: 16 / 9; }}
-.thumb img, .thumb video {{ width: 100%; height: 100%; object-fit: cover; border-radius: 6px; background: #e8ebf0; display: block; }}
-.thumb video {{ position: absolute; inset: 0; display: none; background: #000; }}
+.thumb {{
+  position: relative; width: 100%; aspect-ratio: 16 / 9; overflow: hidden;
+  border-radius: 10px; background: #1a1f2b;
+}}
+.thumb img, .thumb video {{
+  width: 100%; height: 100%; object-fit: cover; background: #1a1f2b; display: block;
+  transition: transform 0.2s ease;
+}}
+.thumb video {{ position: absolute; inset: 0; z-index: 1; display: none; background: #000; }}
 ol .card:hover video {{ display: block; }}
-.thumb video {{ z-index: 1; }}
+ol .card:hover .thumb img {{ transform: scale(1.04); }}
+.time {{
+  position: absolute; z-index: 2; right: 6px; bottom: 6px;
+  border-radius: 4px; padding: 1px 5px; background: rgba(0, 0, 0, 0.78); color: #fff;
+  font-size: 11px; font-weight: 700;
+}}
 .badge {{
-  position: absolute; z-index: 2; left: 6px; top: 6px;
+  position: absolute; z-index: 2; right: 6px; top: 6px;
   border-radius: 999px; padding: 2px 7px; background: #d97706; color: #fff;
   font-size: 11px; font-weight: 700;
 }}
 .badge.queued {{ background: #4c7dff; }}
 .badge.done {{ background: #0f7a3d; }}
 .badge.failed {{ background: #b42318; }}
-.actions {{ display: flex; gap: 6px; }}
-a.view, button.pick, #download-selected {{
-  border: 0; border-radius: 999px; padding: 4px 10px; font: inherit; font-size: 12px; font-weight: 650;
-  text-align: center; text-decoration: none; cursor: pointer;
+button.pick {{
+  position: absolute; z-index: 4; left: 8px; top: 8px;
+  width: 22px; height: 22px; padding: 0; border-radius: 6px; cursor: pointer;
+  border: 2px solid #fff; background: rgba(0, 0, 0, 0.45);
 }}
-a.view {{ flex: 1; background: #4c7dff; color: #fff; }}
-button.pick {{ flex: 1; background: #fff; color: #1c2430; border: 1px solid #d5dbe3; }}
-ol .card.selected button.pick {{ border-color: #d97706; color: #9a3412; background: #fff7ed; }}
-#download-selected {{ background: #d97706; color: #fff; }}
+ol .card.selected button.pick {{ border-color: #d97706; background: #d97706; }}
+ol .card.selected button.pick::after {{
+  content: ""; display: block; width: 5px; height: 9px; margin: 1px auto 0;
+  border: solid #fff; border-width: 0 2px 2px 0; transform: rotate(45deg);
+}}
+ol .card.selected .thumb {{ box-shadow: 0 0 0 2px #d97706; }}
+#download-selected {{
+  border: 0; border-radius: 4px; padding: 5px 12px; background: #d97706; color: #fff;
+  font: inherit; font-size: 12px; font-weight: 700; cursor: pointer;
+}}
 #download-selected:disabled {{ opacity: 0.6; cursor: default; }}
-#batch-note {{ color: #3c4658; font-weight: 550; font-size: 12px; }}
-.recs {{ margin: 4px 0 18px; }}
-.recs h2 {{ margin: 18px 14px 0; font-size: 16px; }}
+#batch-note {{ color: #8b95a8; font-weight: 550; font-size: 12px; }}
+.recs {{ margin: 8px 0 18px; }}
+.recs h2 {{ margin: 16px 36px 0; font-size: 16px; }}
 .recs ol {{ padding-top: 8px; }}
-button.more {{
+button.more, a.more {{
   display: block; margin: 0 auto 8px; border: 0; background: transparent;
-  color: #2450c8; font: inherit; font-weight: 650; cursor: pointer;
+  color: #8eb0ff; font: inherit; font-weight: 650; cursor: pointer;
+  text-align: center; text-decoration: none;
 }}
 button.more:disabled {{ opacity: 0.6; }}
 .title {{
@@ -815,7 +1177,7 @@ button.more:disabled {{ opacity: 0.6; }}
   font-weight: 600;
   line-height: 1.35;
 }}
-.meta {{ display: block; margin-top: 2px; color: #6b7280; font-weight: 400; font-size: 11px; }}
+.meta {{ display: block; margin-top: 2px; color: #8b95a8; font-weight: 400; font-size: 11px; }}
 ul.people {{
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -861,13 +1223,14 @@ ul.people .name {{
   font-size: 12px;
   font-weight: 600;
 }}
-ul.people .count {{ color: #6b7280; font-size: 11px; }}
+ul.people .count {{ color: #8b95a8; font-size: 11px; }}
 </style></head>
 <body data-site="{html.escape(site_id, quote=True)}">
-<header><span>{html.escape(summary)}</span><nav>{"".join(nav)}{batch}</nav></header>
+<header><span>{html.escape(summary)}</span><nav>{nav_html}{batch}</nav></header>
 {people_html}
 {"<ol>" + cards_html + "</ol>" if cards_html else ""}
 {sections_html}
+{pager}
 <script>
 function bindCard(card) {{
   if (card.dataset.bound) return;
@@ -884,10 +1247,12 @@ function bindCard(card) {{
   }});
   const pick = card.querySelector("button.pick");
   if (!pick) return;
-  pick.addEventListener("click", () => {{
+  pick.addEventListener("click", (event) => {{
+    event.preventDefault();
+    event.stopPropagation();
     const on = card.classList.toggle("selected");
-    pick.textContent = on ? "Selected" : "Select";
     pick.setAttribute("aria-pressed", on ? "true" : "false");
+    pick.setAttribute("aria-label", on ? "Selected" : "Select");
     const count = document.querySelectorAll("li.card.selected").length;
     const batch = document.getElementById("download-selected");
     if (!batch) return;
@@ -1471,22 +1836,31 @@ def render_watch_items(items, viewer_origin: str, token: str, site: str) -> str:
     rows = []
     for item in items:
         slug = item["slug"]
-        watch = f"{site.rstrip('/')}/cn/{quote(slug, safe='-_.')}"
+        entry = site_for_domain(site)
+        if entry and entry.get("id") == "jable":
+            watch = item.get("href") or watch_page_url(site, slug)
+        else:
+            watch = watch_page_url(site, slug)
         href = to_proxy(watch, watch, viewer_origin, token, site)
-        preview_url = f"https://d.surrit.com/{quote(slug, safe='-_.')}/preview.mp4"
-        preview = to_proxy(preview_url, preview_url, viewer_origin, token, site)
+        preview_url = item.get("preview") or ""
+        if not preview_url and (not entry or entry.get("id") != "jable"):
+            preview_url = f"https://d.surrit.com/{quote(slug, safe='-_.')}/preview.mp4"
+        preview = to_proxy(preview_url, preview_url, viewer_origin, token, site) if preview_url else ""
         image = ""
         if item.get("img"):
             src = to_proxy(item["img"], item["img"], viewer_origin, token, site)
             image = f'<img alt="" src="{html.escape(src, quote=True)}">'
-        meta = f'<span class="meta">{html.escape(item["meta"])}</span>' if item.get("meta") else ""
+        clock, flag = split_card_meta(item.get("meta") or "")
+        duration = f'<span class="time">{html.escape(clock)}</span>' if clock else ""
+        meta = f'<span class="meta">{html.escape(flag)}</span>' if flag else ""
         rows.append(
             "<li><a href=\"{href}\" data-preview=\"{preview}\">"
-            "<span class=\"thumb\">{image}<video muted loop playsinline preload=\"none\"></video></span>"
-            "<span><span class=\"title\">{title}</span>{meta}</span></a></li>".format(
+            "<span class=\"thumb\">{image}<video muted loop playsinline preload=\"none\"></video>{duration}</span>"
+            "<span class=\"copy\"><span class=\"title\">{title}</span>{meta}</span></a></li>".format(
                 href=html.escape(href, quote=True),
                 preview=html.escape(preview, quote=True),
                 image=image,
+                duration=duration,
                 title=html.escape(item.get("title") or slug),
                 meta=meta,
             )
@@ -1507,36 +1881,67 @@ def render_video_page(
     side=None,
     bottom=None,
 ) -> str:
+    poster = ""
     cover = ""
     if image:
         src = to_proxy(image, image, viewer_origin, token, site)
+        poster = f' poster="{html.escape(src, quote=True)}"'
         cover = f'<img alt="" src="{html.escape(src, quote=True)}">'
+    if site_id == "jable":
+        player = f'<div class="player">{cover}</div>'
+    else:
+        preview_url = f"https://d.surrit.com/{quote(slug, safe='-_.')}/preview.mp4"
+        preview = to_proxy(preview_url, preview_url, viewer_origin, token, site)
+        player = (
+            f'<div class="player"><video controls playsinline preload="none" '
+            f'src="{html.escape(preview, quote=True)}"{poster}></video></div>'
+        )
+    root = (site or "").rstrip("/")
+    home_path = "/"
+    for entry in SITES:
+        if (entry.get("domain") or "").rstrip("/") == root:
+            home_path = entry.get("home") or "/"
+            break
+    if not str(home_path).startswith("/"):
+        home_path = "/" + str(home_path)
+    home_url = root + home_path
+    home_href = html.escape(to_proxy(home_url, home_url, viewer_origin, token, site), quote=True)
     heading = html.escape(title or slug)
     if ready and site_id:
         action = (
-            '<p class="ready">Download ready</p>'
-            '<section id="picker">'
-            '<p class="k">Save to</p>'
-            '<p id="save-path"></p>'
+            '<div class="actions">'
+            f'<button type="button" id="download" data-site="{html.escape(site_id, quote=True)}" '
+            f'data-slug="{html.escape(slug, quote=True)}">Download</button>'
+            '<button type="button" id="change-folder" class="ghost">Save to <span id="save-path"></span></button>'
+            '</div>'
+            '<div id="meter" hidden><i></i></div>'
+            '<p id="job"></p>'
+            '<section id="picker" hidden>'
+            '<p class="k">Choose a folder</p>'
             '<div id="drives"></div>'
             '<div id="crumb"></div>'
             '<ul id="dirs"></ul>'
             '<p id="picker-note"></p>'
             '</section>'
-            f'<button type="button" id="download" data-site="{html.escape(site_id, quote=True)}" '
-            f'data-slug="{html.escape(slug, quote=True)}">Download</button>'
-            '<p id="job"></p>'
         )
     elif ready:
         action = '<p class="ready">Download ready</p><p id="job">This tab cannot start a download.</p>'
     else:
-        action = '<p class="missing">No playlist link on this page</p>'
+        action = '<p class="missing">No playlist link on this page</p><p id="job"></p>'
     side_html = ""
     if side:
-        side_html = f'<ol class="side">{render_watch_items(side, viewer_origin, token, site)}</ol>'
+        side_html = (
+            '<aside><h2>Up next</h2><ol class="side">'
+            + render_watch_items(side, viewer_origin, token, site)
+            + "</ol></aside>"
+        )
     bottom_html = ""
     if bottom:
-        bottom_html = f'<ol class="bottom">{render_watch_items(bottom, viewer_origin, token, site)}</ol>'
+        bottom_html = (
+            '<section class="related"><h2>Related</h2><ol class="bottom">'
+            + render_watch_items(bottom, viewer_origin, token, site)
+            + "</ol></section>"
+        )
     hover = ""
     if side or bottom:
         hover = """
@@ -1556,60 +1961,86 @@ document.querySelectorAll("a[data-preview]").forEach((link) => {
 </script>"""
     return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><style>
-body {{ margin: 0; background: #f4f6f8; color: #1c2430; font: 14px/1.4 "Segoe UI", sans-serif; }}
-main {{ max-width: 1100px; margin: 0 auto; padding: 16px; }}
-main > img {{ width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 10px; background: #e8ebf0; display: block; }}
-h1 {{ font-size: 16px; line-height: 1.35; margin: 12px 0 8px; }}
-.ready {{ color: #0f7a3d; font-weight: 650; margin: 0 0 10px; }}
-.missing {{ color: #8a5a00; margin: 0; }}
-button {{
-  border: 0; border-radius: 999px; padding: 8px 16px; background: #4c7dff; color: #fff;
-  font: inherit; font-weight: 650; cursor: pointer;
+body {{ margin: 0; background: #0c0e13; color: #e7edf6; font: 14px/1.4 "Segoe UI", sans-serif; }}
+main {{ max-width: 1280px; margin: 0 auto; padding: 14px 16px 28px; }}
+.navline {{ display: flex; gap: 14px; align-items: center; margin: 0 0 10px; }}
+.navline a, button.text {{ color: #8eb0ff; text-decoration: none; font-weight: 650; font-size: 13px; }}
+button.text {{ border: 0; background: transparent; padding: 0; cursor: pointer; }}
+.stage {{ display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }}
+@media (min-width: 960px) {{
+  .stage {{ grid-template-columns: minmax(0, 1fr) 340px; align-items: start; }}
 }}
-button:disabled {{ opacity: 0.6; cursor: default; }}
-#job {{ min-height: 1.2em; color: #3c4658; font-size: 13px; }}
-#picker {{ margin: 0 0 12px; }}
-#save-path {{ margin: 0 0 8px; font-weight: 650; word-break: break-all; }}
+.player {{ background: #000; border-radius: 12px; overflow: hidden; aspect-ratio: 16 / 9; }}
+.player video, .player img {{ width: 100%; height: 100%; object-fit: contain; background: #000; display: block; }}
+h1 {{ font-size: 18px; line-height: 1.35; margin: 12px 0 8px; }}
+h2 {{ font-size: 16px; margin: 0 0 10px; }}
+.ready {{ color: #8fcaa8; font-weight: 650; margin: 0 0 10px; }}
+.missing {{ color: #e6c07b; margin: 0; }}
+.actions {{ display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; margin: 8px 0; }}
+#download {{
+  border: 0; border-radius: 999px; height: 40px; padding: 0 18px; background: #4c7dff; color: #fff;
+  font: inherit; font-weight: 700; cursor: pointer;
+}}
+#download:disabled {{ opacity: 0.6; cursor: default; }}
+button.ghost {{
+  border: 0; background: transparent; color: #c5cedd; font: inherit; cursor: pointer;
+  text-align: left; padding: 0; max-width: 100%;
+}}
+#save-path {{ font-weight: 650; word-break: break-all; }}
+#meter {{ height: 4px; margin: 8px 0; border-radius: 999px; background: #2a3140; overflow: hidden; }}
+#meter[hidden] {{ display: none; }}
+#meter i {{ display: block; height: 100%; width: 0; background: #d97706; }}
+#job {{ min-height: 1.2em; margin: 6px 0 0; color: #8b95a8; font-size: 13px; }}
+#picker {{
+  margin: 10px 0 12px; padding: 12px; border: 1px solid #2a3140; border-radius: 12px; background: #141820;
+}}
+#picker[hidden] {{ display: none; }}
 #drives, #crumb {{ display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; }}
 button.drive, button.crumb, #dirs button {{
-  border: 1px solid #d5dbe3; border-radius: 8px; background: #fff; color: #1c2430;
-  font-weight: 550; padding: 6px 10px;
+  border: 1px solid #2a3140; border-radius: 8px; background: #0d1118; color: #e7edf6;
+  font: inherit; font-weight: 550; padding: 6px 10px; cursor: pointer;
 }}
-button.drive.here, button.crumb.here {{ border-color: #4c7dff; color: #2450c8; }}
+button.drive.here, button.crumb.here {{ border-color: #6b93ff; color: #d6e2ff; }}
 #dirs {{
   list-style: none; margin: 0 0 8px; padding: 0; max-height: 240px; overflow: auto;
-  border: 1px solid #e3e6ec; border-radius: 10px; background: #fff;
+  border: 1px solid #2a3140; border-radius: 10px; background: #0d1118;
 }}
 #dirs button {{
   display: block; width: 100%; text-align: left; border: 0; border-radius: 0;
-  border-bottom: 1px solid #eef1f5;
+  border-bottom: 1px solid #2a3140;
 }}
-#dirs button:hover {{ background: #f4f7ff; }}
-#picker-note {{ margin: 0; min-height: 1.2em; color: #8a5a00; font-size: 13px; }}
-.facts {{ display: grid; gap: 6px; margin: 12px 0; font-size: 13px; }}
+#dirs button:hover {{ background: #1c2433; }}
+#picker-note {{ margin: 0; min-height: 1.2em; color: #e6c07b; font-size: 13px; }}
+.facts {{
+  display: grid; gap: 6px; margin: 12px 0 0; padding: 12px;
+  border: 1px solid #2a3140; border-radius: 12px; background: #141820; font-size: 13px;
+}}
 .fact {{ display: grid; grid-template-columns: 4.5em minmax(0, 1fr); gap: 8px; }}
-.k {{ color: #5c677a; }}
+.k {{ color: #8b95a8; }}
 .v {{ min-width: 0; line-height: 1.45; }}
-.v a {{ color: #2450c8; text-decoration: none; }}
+.v a {{ color: #8eb0ff; text-decoration: none; }}
 .v a:hover {{ text-decoration: underline; }}
-ol {{ list-style: none; margin: 18px 0 0; padding: 0; }}
-ol a {{
-  min-width: 0; text-decoration: none; color: inherit; background: #fff;
-  border: 1px solid #e3e6ec; border-radius: 10px; padding: 6px;
-}}
-.thumb {{ position: relative; width: 100%; aspect-ratio: 16 / 9; }}
-.thumb img, .thumb video {{ width: 100%; height: 100%; object-fit: cover; border-radius: 6px; background: #e8ebf0; display: block; }}
+.related {{ margin-top: 22px; }}
+ol {{ list-style: none; margin: 0; padding: 0; }}
+ol a {{ min-width: 0; text-decoration: none; color: inherit; }}
+.thumb {{ position: relative; width: 100%; aspect-ratio: 16 / 9; overflow: hidden; border-radius: 8px; background: #1a1f2b; }}
+.thumb img, .thumb video {{ width: 100%; height: 100%; object-fit: cover; background: #1a1f2b; display: block; }}
 .thumb video {{ position: absolute; inset: 0; display: none; background: #000; }}
 ol a:hover video {{ display: block; }}
+.time {{
+  position: absolute; z-index: 2; right: 4px; bottom: 4px;
+  border-radius: 4px; padding: 1px 4px; background: rgba(0, 0, 0, 0.78); color: #fff;
+  font-size: 11px; font-weight: 700;
+}}
 ol .title {{
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
   overflow: hidden; font-size: 12px; font-weight: 600; line-height: 1.35;
 }}
-ol .meta {{ display: block; margin-top: 2px; color: #6b7280; font-weight: 400; font-size: 11px; }}
-ol.side {{ display: grid; gap: 12px; }}
-ol.side a {{ display: grid; grid-template-columns: 165px minmax(0, 1fr); gap: 12px; align-items: center; }}
+ol .meta {{ display: block; margin-top: 2px; color: #8b95a8; font-weight: 400; font-size: 11px; }}
+ol.side {{ display: grid; gap: 10px; }}
+ol.side a {{ display: grid; grid-template-columns: 160px minmax(0, 1fr); gap: 8px; align-items: center; }}
 ol.bottom {{
-  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 10px;
 }}
 ol.bottom a {{ display: flex; flex-direction: column; gap: 6px; }}
 @media (min-width: 700px) {{
@@ -1621,11 +2052,16 @@ ol.bottom a {{ display: flex; flex-direction: column; gap: 6px; }}
 </style></head>
 <body>
 <main>
-{cover}
+<div class="stage">
+<div class="primary">
+<p class="navline"><a href="{home_href}">Home</a><button type="button" id="back" class="text" data-home="{home_href}">Back</button></p>
+{player}
 <h1>{heading}</h1>
-{render_video_facts(facts or [], viewer_origin, token, site)}
 {action}
+{render_video_facts(facts or [], viewer_origin, token, site)}
+</div>
 {side_html}
+</div>
 {bottom_html}
 </main>
 {hover}
@@ -1634,6 +2070,27 @@ const button = document.getElementById("download");
 const job = document.getElementById("job");
 let savePath = "";
 const pickerNote = document.getElementById("picker-note");
+const back = document.getElementById("back");
+if (back) {{
+  back.addEventListener("click", () => {{
+    if (history.length > 1) history.back();
+    else if (back.dataset.home) location.href = back.dataset.home;
+  }});
+}}
+const changeFolder = document.getElementById("change-folder");
+const picker = document.getElementById("picker");
+if (changeFolder && picker) {{
+  changeFolder.addEventListener("click", () => {{
+    picker.hidden = !picker.hidden;
+  }});
+}}
+const meter = document.getElementById("meter");
+const meterFill = meter ? meter.querySelector("i") : null;
+function setMeter(on, percent) {{
+  if (!meter || !meterFill) return;
+  meter.hidden = !on;
+  meterFill.style.width = Math.max(0, Math.min(100, percent || 0)) + "%";
+}}
 function addButton(parent, className, label, path, current) {{
   const item = document.createElement("button");
   item.type = "button";
@@ -1694,12 +2151,20 @@ if (button && job) {{
     if (data.status === "queued") {{
       job.textContent = "Queued" + retry;
       button.disabled = true;
+      setMeter(true, 8);
       return true;
     }}
     if (data.status === "running") {{
-      if (data.phase === "combining") job.textContent = "Combining…" + retry;
-      else if (data.total) job.textContent = "Downloading " + data.percent + "% · " + data.done + "/" + data.total + retry;
-      else job.textContent = "Downloading…" + retry;
+      if (data.phase === "combining") {{
+        job.textContent = "Combining…" + retry;
+        setMeter(true, 100);
+      }} else if (data.total) {{
+        job.textContent = "Downloading " + data.percent + "% · " + data.done + "/" + data.total + retry;
+        setMeter(true, data.percent || 0);
+      }} else {{
+        job.textContent = "Downloading…" + retry;
+        setMeter(true, 8);
+      }}
       button.disabled = true;
       return true;
     }}
@@ -1707,11 +2172,13 @@ if (button && job) {{
       job.textContent = "Saved to " + (data.output || "downloads");
       button.disabled = false;
       button.textContent = "Download";
+      setMeter(false, 0);
       return false;
     }}
     if (data.status === "failed" || data.ok === false) {{
       job.textContent = data.detail || "Download failed";
       button.disabled = false;
+      setMeter(false, 0);
       return false;
     }}
     return false;
@@ -1729,6 +2196,7 @@ if (button && job) {{
   button.addEventListener("click", async () => {{
     button.disabled = true;
     job.textContent = "Starting download…";
+    if (picker) picker.hidden = true;
     try {{
       const body = new URLSearchParams({{ site, slug, folder: savePath }});
       const res = await fetch("/api/download", {{
@@ -1818,6 +2286,193 @@ def read_limited(resp) -> bytes:
     return b"".join(chunks)
 
 
+def is_cloudflare_challenge(status: int, headers, body: bytes) -> bool:
+    if status != 403:
+        return False
+    if (headers.get("Cf-Mitigated") or "").lower() == "challenge":
+        return True
+    sample = body[:2000].lower()
+    return b"just a moment" in sample or b"challenge-platform" in sample
+
+
+def system_a_records(host: str):
+    host = (host or "").strip(".").lower()
+    if not host:
+        return []
+    found = []
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return []
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except (ValueError, TypeError, IndexError):
+            continue
+        if ip.version != 4 or blocked_ip(ip):
+            continue
+        text = str(ip)
+        if text not in found:
+            found.append(text)
+    return found
+
+
+def doh_a_records(host: str):
+    """A records from public DNS. Local DNS for this host is often wrong."""
+    host = (host or "").strip(".").lower()
+    if not host or len(host) > 253:
+        return []
+    now = time.time()
+    with _DOH_LOCK:
+        cached = _DOH_CACHE.get(host)
+        if cached and cached[0] > now:
+            return list(cached[1])
+    curl = shutil.which("curl") or shutil.which("curl.exe")
+    if not curl:
+        return []
+    found = []
+    for template in _DOH_ENDPOINTS:
+        command = [
+            curl,
+            "-s",
+            "--connect-timeout",
+            "6",
+            "--max-time",
+            "10",
+            "-H",
+            "Accept: application/dns-json",
+            template.format(host=quote(host, safe=".-")),
+        ]
+        try:
+            completed = subprocess.run(command, capture_output=True, timeout=12, check=False)
+            data = json.loads(completed.stdout.decode("utf-8", errors="replace") or "{}")
+        except (OSError, subprocess.TimeoutExpired, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        for answer in data.get("Answer") or []:
+            if not isinstance(answer, dict) or int(answer.get("type") or 0) != 1:
+                continue
+            raw = str(answer.get("data") or "").strip()
+            try:
+                ip = ipaddress.ip_address(raw)
+            except ValueError:
+                continue
+            if ip.version != 4 or blocked_ip(ip):
+                continue
+            text = str(ip)
+            if text not in found:
+                found.append(text)
+        if found:
+            break
+    with _DOH_LOCK:
+        _DOH_CACHE[host] = (now + _DOH_TTL, tuple(found))
+    return found
+
+
+def dns_pins(host: str):
+    """Public IPs when local DNS does not match them."""
+    public = doh_a_records(host)
+    if not public:
+        return []
+    local = system_a_records(host)
+    if local and set(local) & set(public):
+        return []
+    return public
+
+
+def fetch_with_curl(url: str, accept: str, site: str, document: bool = False, pins=None):
+    """Retry a document the HTTP library was challenged on, using the system curl."""
+    curl = shutil.which("curl") or shutil.which("curl.exe")
+    if not curl:
+        return None
+    assert_public_url(url)
+    header_path = tempfile.NamedTemporaryFile(delete=False)
+    body_path = tempfile.NamedTemporaryFile(delete=False)
+    header_path.close()
+    body_path.close()
+    host = urlparse(url).hostname or ""
+    command = [
+        curl,
+        "-sL",
+        "--max-redirs",
+        "10",
+        "--max-filesize",
+        str(MAX_BYTES),
+        "--connect-timeout",
+        "8",
+        "-A",
+        UA,
+        "-H",
+        f"Accept: {accept or '*/*'}",
+        "-H",
+        "Accept-Language: zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+    ]
+    for ip in pins or []:
+        try:
+            parsed = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if parsed.version != 4 or blocked_ip(parsed):
+            continue
+        command.extend(["--resolve", f"{host}:443:{ip}", "--resolve", f"{host}:80:{ip}"])
+    if document or "html" in (accept or "").lower():
+        command.extend([
+            "-H", "Sec-Fetch-Dest: document",
+            "-H", "Sec-Fetch-Mode: navigate",
+            "-H", "Sec-Fetch-Site: none",
+            "-H", "Upgrade-Insecure-Requests: 1",
+        ])
+    else:
+        command.extend(["-H", f"Referer: {site.rstrip('/')}/"])
+    command.extend([
+        "-D", header_path.name,
+        "-o", body_path.name,
+        "-w", "%{url_effective}\n%{http_code}",
+        url,
+    ])
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            timeout=40,
+            check=False,
+        )
+        raw = Path(body_path.name).read_bytes()
+        header_text = Path(header_path.name).read_text(encoding="utf-8", errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        for path in (header_path.name, body_path.name):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    if completed.returncode != 0 or len(raw) > MAX_BYTES:
+        return None
+    lines = [line.strip() for line in completed.stdout.decode("utf-8", errors="replace").splitlines() if line.strip()]
+    if len(lines) < 2 or not lines[-1].isdigit():
+        return None
+    final_url = lines[-2]
+    status = int(lines[-1])
+    try:
+        assert_public_url(final_url)
+    except FetchError:
+        return None
+    blocks = re.split(r"\r?\n\r?\n", header_text.strip())
+    content_type = "application/octet-stream"
+    for block in reversed(blocks):
+        if not block.upper().startswith("HTTP/"):
+            continue
+        match = re.search(r"(?im)^content-type:\s*(.+)$", block)
+        if match:
+            content_type = safe_content_type(match.group(1), content_type)
+        break
+    if is_cloudflare_challenge(status, {}, raw):
+        return None
+    return status, raw, content_type, final_url
+
+
 def fetch_upstream(url: str, accept: str, site: str):
     import requests
 
@@ -1832,6 +2487,17 @@ def fetch_upstream(url: str, accept: str, site: str):
         "Origin": site,
         "Referer": site + "/",
     }
+    first_host = urlparse(url).hostname or ""
+    pins = dns_pins(first_host)
+    if pins:
+        accept_l = (accept or "").lower()
+        document = "html" in accept_l or accept_l in ("", "*/*")
+        curled = fetch_with_curl(current, accept, site, document=document, pins=pins)
+        if curled:
+            status, body, content_type, final_url = curled
+            print(f"upstream {status} {urlparse(final_url).hostname} origin={site}")
+            return status, body, content_type, final_url
+        raise FetchError("Could not connect to the host")
     for _ in range(10):
         assert_public_url(current)
         parts = urlparse(current)
@@ -1864,6 +2530,15 @@ def fetch_upstream(url: str, accept: str, site: str):
             resp.headers.get("Content-Type", ""),
             "application/octet-stream",
         )
+        if is_cloudflare_challenge(resp.status_code, resp.headers, body):
+            document = looks_like_html(content_type, body)
+            host_pins = dns_pins(parts.hostname or "")
+            for _ in range(2):
+                curled = fetch_with_curl(current, accept, site, document=document, pins=host_pins)
+                if curled:
+                    status, body, content_type, final_url = curled
+                    print(f"upstream {status} {urlparse(final_url).hostname} origin={site}")
+                    return status, body, content_type, final_url
         print(f"upstream {resp.status_code} {parts.hostname} origin={site}")
         return resp.status_code, body, content_type, current
     raise FetchError(f"Too many redirects (last status {last_status})")
@@ -2262,7 +2937,7 @@ def _launch(job: dict) -> str:
     if not HLS_SCRIPT.is_file():
         return "download_hls.py is missing"
     slug = job["slug"]
-    page_url = site["domain"].rstrip("/") + "/cn/" + quote(slug, safe="-_.")
+    page_url = watch_page_url(site["domain"], slug)
     try:
         status, body, content_type, _final_url = fetch_upstream(page_url, "text/html", site["domain"])
     except FetchError as exc:
@@ -2555,8 +3230,8 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path in ("/", "/index.html"):
             self.serve_index()
             return
-        if parsed.path == "/favicon.ico":
-            self.send_bytes(204, b"", "image/x-icon", [])
+        if parsed.path in ("/favicon.ico", "/favicon.svg"):
+            self.serve_favicon()
             return
         if parsed.path == "/api/open":
             self.serve_open()
@@ -2683,6 +3358,17 @@ class Handler(BaseHTTPRequestHandler):
             [("Access-Control-Allow-Origin", "*")],
         )
 
+    def serve_favicon(self):
+        if not FAVICON_PATH.is_file():
+            self.send_bytes(204, b"", "image/svg+xml", [])
+            return
+        self.send_bytes(
+            200,
+            FAVICON_PATH.read_bytes(),
+            "image/svg+xml",
+            [("Cache-Control", "public, max-age=86400")],
+        )
+
     def serve_index(self):
         if not INDEX_PATH.is_file():
             body = error_page("Missing static/index.html")
@@ -2795,10 +3481,16 @@ class Handler(BaseHTTPRequestHandler):
             text = decode_body(body, content_type)
             slug = video_slug(final_url)
             playlist = find_m3u8(text) if slug else ""
+            matched = site_for_domain(site)
             if slug and playlist:
-                side, bottom = fetch_recommendations(
-                    text, site, slug, page_locale(text, final_url)
-                )
+                if matched and matched.get("id") == "jable":
+                    side, bottom = [], jable_related(text, site, slug)
+                    facts = extract_jable_facts(text, site)
+                else:
+                    side, bottom = fetch_recommendations(
+                        text, site, slug, page_locale(text, final_url)
+                    )
+                    facts = extract_video_facts(text)
                 page = render_video_page(
                     slug,
                     page_title(text, slug),
@@ -2808,7 +3500,7 @@ class Handler(BaseHTTPRequestHandler):
                     origin,
                     TOKEN,
                     site,
-                    extract_video_facts(text),
+                    facts,
                     side,
                     bottom,
                 )
@@ -2828,26 +3520,30 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
             on_search = "/search" in urlparse(final_url).path.lower()
-            people = extract_actresses(text) if on_search else []
-            items = extract_cards(text) if is_result_list(final_url, text) else []
-            if items or people:
-                sections = []
-                matched = next(
-                    (
-                        entry for entry in SITES
-                        if (entry.get("domain") or "").rstrip("/") == (site or "").rstrip("/")
-                    ),
-                    None,
-                )
-                home = (matched or {}).get("home") or ""
-                path = urlparse(final_url).path.rstrip("/")
-                if (
-                    home
-                    and path == home.rstrip("/")
-                    and page_number(final_url) == 1
-                    and "/search" not in path.lower()
-                ):
+            people = []
+            items = []
+            sections = []
+            home = (matched or {}).get("home") or ""
+            path = urlparse(final_url).path.rstrip("/")
+            is_home = (
+                bool(home)
+                and path == home.rstrip("/")
+                and list_page_number(final_url, site) == 1
+                and "/search" not in path.lower()
+            )
+            if matched and matched.get("id") == "jable":
+                if is_home:
+                    sections = extract_jable_home(text, site)
+                    if not sections and is_result_list(final_url, text, site):
+                        items = cards_for_page(text, site)
+                elif is_result_list(final_url, text, site):
+                    items = cards_for_page(text, site)
+            else:
+                people = extract_actresses(text) if on_search else []
+                items = extract_cards(text) if is_result_list(final_url, text, site) else []
+                if is_home:
                     sections = fetch_home_sections(text, site, page_locale(text, final_url))
+            if items or people or sections:
                 page = render_ordered_list(
                     items, final_url, text, origin, TOKEN, site, people, sections
                 )

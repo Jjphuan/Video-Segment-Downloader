@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Viewer</title>
+  <title>JSEGMENT</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
   <style>
     :root {
       color-scheme: dark;
@@ -48,6 +49,20 @@
       padding: 10px 16px 8px;
     }
 
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: none;
+      color: inherit;
+      text-decoration: none;
+      font-size: 15px;
+      font-weight: 750;
+      letter-spacing: 0.08em;
+    }
+
+    .brand svg { flex: none; display: block; }
+
     .tabs {
       display: flex;
       gap: 6px;
@@ -72,6 +87,22 @@
       background: #243044;
       color: white;
     }
+
+    #dl-badge {
+      display: inline-grid;
+      place-items: center;
+      min-width: 16px;
+      height: 16px;
+      margin-left: 6px;
+      padding: 0 4px;
+      border-radius: 999px;
+      background: #d97706;
+      color: white;
+      font-size: 11px;
+      font-weight: 700;
+    }
+
+    #dl-badge[hidden] { display: none; }
 
     form {
       display: flex;
@@ -147,11 +178,57 @@
     #status[data-kind="warn"] { color: var(--warn); }
     #status[data-kind="error"] { color: var(--error); }
 
+    #shelf {
+      margin: 0 16px 10px;
+    }
+
+    #shelf[hidden] { display: none; }
+
+    #shelf-open {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      width: 100%;
+      height: 36px;
+      padding: 0 12px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--field);
+      color: var(--text);
+      font: inherit;
+      cursor: pointer;
+    }
+
+    #shelf-label {
+      flex: none;
+      max-width: 46%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 12px;
+      font-weight: 650;
+    }
+
+    .shelf-bar {
+      flex: 1;
+      height: 4px;
+      border-radius: 999px;
+      background: #2a3140;
+      overflow: hidden;
+    }
+
+    #shelf-fill {
+      display: block;
+      height: 100%;
+      width: 0;
+      background: #d97706;
+    }
+
     main {
       position: relative;
       flex: 1;
       min-height: 0;
-      background: #f4f6f8;
+      background: var(--bg);
     }
 
     #empty {
@@ -178,8 +255,8 @@
       inset: 0;
       display: grid;
       place-items: center;
-      color: #5c677a;
-      background: #0c0e13;
+      color: var(--muted);
+      background: var(--bg);
     }
 
     #downloads-panel {
@@ -187,8 +264,8 @@
       inset: 0;
       z-index: 2;
       overflow: auto;
-      background: #f4f6f8;
-      color: #1c2430;
+      background: var(--bg);
+      color: var(--text);
     }
 
     #downloads-panel[hidden] { display: none; }
@@ -198,28 +275,28 @@
       top: 0;
       z-index: 1;
       padding: 12px 14px;
-      background: #fff;
-      border-bottom: 1px solid #e3e6ec;
+      background: var(--bar);
+      border-bottom: 1px solid var(--line);
       font-weight: 650;
     }
 
     .dl-body { max-width: 860px; margin: 0 auto; padding: 8px 14px 24px; }
     .dl-body h2 { margin: 16px 0 8px; font-size: 13px; }
-    .dl-note { margin: 8px 0 0; color: #5c677a; font-size: 12px; }
+    .dl-note { margin: 8px 0 0; color: var(--muted); font-size: 12px; }
     #downloads-panel ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
     #downloads-panel li {
-      background: #fff;
-      border: 1px solid #e3e6ec;
+      background: var(--bar);
+      border: 1px solid var(--line);
       border-radius: 10px;
       padding: 10px 12px;
     }
-    #downloads-panel li.empty { color: #6b7280; background: transparent; border-style: dashed; }
+    #downloads-panel li.empty { color: var(--muted); background: transparent; border-style: dashed; }
     #downloads-panel .row { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
     #downloads-panel .row strong { font-size: 13px; }
-    #downloads-panel .row span { color: #3c4658; font-size: 12px; font-weight: 650; white-space: nowrap; }
-    #downloads-panel .bar { height: 8px; margin-top: 8px; border-radius: 999px; background: #e8ebf0; overflow: hidden; }
+    #downloads-panel .row span { color: var(--text); font-size: 12px; font-weight: 650; white-space: nowrap; }
+    #downloads-panel .bar { height: 8px; margin-top: 8px; border-radius: 999px; background: #2a3140; overflow: hidden; }
     #downloads-panel .bar i { display: block; height: 100%; background: #d97706; }
-    #downloads-panel .path { margin: 6px 0 0; color: #5c677a; font-size: 12px; word-break: break-all; }
+    #downloads-panel .path { margin: 6px 0 0; color: var(--muted); font-size: 12px; word-break: break-all; }
 
     iframe {
       position: absolute;
@@ -240,6 +317,16 @@
 <body>
   <div class="top">
     <header>
+      <a class="brand" href="/">
+        <svg class="mark" viewBox="0 0 32 32" width="28" height="28" aria-hidden="true">
+          <rect x="1.25" y="1.25" width="29.5" height="29.5" rx="7" fill="#141820" stroke="#4c7dff" stroke-width="1.5"/>
+          <rect x="7" y="8" width="14" height="3" rx="1" fill="#4c7dff"/>
+          <rect x="7" y="14.5" width="10" height="3" rx="1" fill="#8eb0ff"/>
+          <rect x="7" y="21" width="6" height="3" rx="1" fill="#4c7dff"/>
+          <path d="M20 13.2 L26.5 16.5 L20 19.8 Z" fill="#e7edf6"/>
+        </svg>
+        <span>JSEGMENT</span>
+      </a>
       <nav id="tabs" class="tabs" aria-label="Sites"></nav>
       <form id="search">
         <label class="field">
@@ -247,12 +334,18 @@
             <circle cx="11" cy="11" r="6.25" stroke-width="1.8"/>
             <path d="M16 16.5L20 20.5" stroke-width="1.8" stroke-linecap="round"/>
           </svg>
-          <input id="q" name="q" type="search" placeholder="Search" aria-label="Search" maxlength="200" autocomplete="off" />
+          <input id="q" name="q" type="search" placeholder="Search" aria-label="Search" title="Press / to search" maxlength="200" autocomplete="off" />
         </label>
         <button type="submit" id="go">Search</button>
       </form>
     </header>
     <p id="status" role="status">Loading the home page.</p>
+    <div id="shelf" hidden>
+      <button type="button" id="shelf-open">
+        <span id="shelf-label"></span>
+        <span class="shelf-bar"><i id="shelf-fill"></i></span>
+      </button>
+    </div>
   </div>
   <main>
     <div id="empty" hidden>
@@ -294,7 +387,7 @@
     const loading = document.getElementById("loading");
     let frame = document.getElementById("frame");
     let controller = null;
-    let downloadTimer = 0;
+    let jobsTimer = 0;
     const downloadsPanel = document.getElementById("downloads-panel");
     let active = sites.find((site) => site.enabled) || sites[0];
 
@@ -312,6 +405,10 @@
     downloadsTab.type = "button";
     downloadsTab.id = "downloads-tab";
     downloadsTab.textContent = "Downloads";
+    const downloadBadge = document.createElement("span");
+    downloadBadge.id = "dl-badge";
+    downloadBadge.hidden = true;
+    downloadsTab.appendChild(downloadBadge);
     downloadsTab.setAttribute("aria-selected", "false");
     downloadsTab.addEventListener("click", () => openDownloads());
     tabs.appendChild(downloadsTab);
@@ -387,14 +484,14 @@
         const kind = res.headers.get("X-Body-Kind") || "html";
         showHtml(html);
         loading.hidden = true;
-        const place = query ? "search · " + query : "home";
+        const place = query ? "Search · " + query : "Home";
         if (!res.ok || upstream === "0") {
           const detail = new DOMParser().parseFromString(html, "text/html").querySelector("p");
           setStatus(detail && detail.textContent ? detail.textContent : "Could not load", "error");
         } else if (Number(upstream) >= 400) {
-          setStatus(upstream + " · " + label + " · " + place, "warn");
+          setStatus(label + " · " + place + " · " + upstream, "warn");
         } else {
-          setStatus(upstream + " · " + kind + " · " + label + " · " + place, "ok");
+          setStatus(label + " · " + place, kind === "list" || kind === "video" ? "ok" : "");
         }
       } catch (err) {
         if (err.name === "AbortError") return;
@@ -412,8 +509,6 @@
     }
 
     function hideDownloads() {
-      if (downloadTimer) clearTimeout(downloadTimer);
-      downloadTimer = 0;
       downloadsPanel.hidden = true;
     }
 
@@ -468,30 +563,46 @@
       });
     }
 
-    async function paintDownloadPage() {
+    function scheduleJobs() {
+      if (jobsTimer) clearTimeout(jobsTimer);
+      jobsTimer = setTimeout(refreshJobs, downloadsPanel.hidden ? 2000 : 1000);
+    }
+
+    async function refreshJobs() {
       try {
         const res = await fetch("/api/downloads");
         const data = await res.json();
         const jobs = data.jobs || [];
-        document.getElementById("download-summary").textContent =
-          "Downloading " + (data.running || 0) + " of " + (data.limit || 3) + " · Queued " + (data.queued || 0);
-        fillDownloadList("dl-running", jobs.filter((job) => job.status === "running"), "Nothing downloading");
-        fillDownloadList("dl-queued", jobs.filter((job) => job.status === "queued"), "Nothing queued");
-        const done = jobs.filter((job) => job.status === "done").sort((a, b) => (b.finished || 0) - (a.finished || 0));
-        fillDownloadList("dl-done", done, "Nothing completed");
-        fillDownloadList("dl-failed", jobs.filter((job) => job.status === "failed"), "Nothing failed");
-        setStatus("Downloads", "ok");
+        const active = (data.running || 0) + (data.queued || 0);
+        downloadBadge.hidden = active === 0;
+        downloadBadge.textContent = active > 9 ? "9+" : String(active);
+        const shelf = document.getElementById("shelf");
+        const current = jobs.find((job) => job.status === "running") || jobs.find((job) => job.status === "queued");
+        if (current && downloadsPanel.hidden) {
+          shelf.hidden = false;
+          document.getElementById("shelf-label").textContent = current.slug + " · " + jobLabel(current);
+          const percent = current.status === "running" ? (current.percent || 0) : 8;
+          document.getElementById("shelf-fill").style.width = percent + "%";
+        } else {
+          shelf.hidden = true;
+        }
+        if (!downloadsPanel.hidden) {
+          document.getElementById("download-summary").textContent =
+            "Downloading " + (data.running || 0) + " of " + (data.limit || 3) + " · Queued " + (data.queued || 0);
+          fillDownloadList("dl-running", jobs.filter((job) => job.status === "running"), "Nothing downloading");
+          fillDownloadList("dl-queued", jobs.filter((job) => job.status === "queued"), "Nothing queued");
+          const done = jobs.filter((job) => job.status === "done").sort((a, b) => (b.finished || 0) - (a.finished || 0));
+          fillDownloadList("dl-done", done, "Nothing completed");
+          fillDownloadList("dl-failed", jobs.filter((job) => job.status === "failed"), "Nothing failed");
+          setStatus("Downloads", "ok");
+        }
       } catch (err) {
-        document.getElementById("download-summary").textContent = "Could not read downloads";
-        setStatus(err.message || "Could not read downloads", "error");
+        if (!downloadsPanel.hidden) {
+          document.getElementById("download-summary").textContent = "Could not read downloads";
+          setStatus(err.message || "Could not read downloads", "error");
+        }
       }
-    }
-
-    function watchDownloads() {
-      if (downloadsPanel.hidden) return;
-      paintDownloadPage().finally(() => {
-        if (!downloadsPanel.hidden) downloadTimer = setTimeout(watchDownloads, 1000);
-      });
+      scheduleJobs();
     }
 
     function openDownloads() {
@@ -504,10 +615,23 @@
       loading.hidden = true;
       frame.hidden = true;
       downloadsPanel.hidden = false;
+      document.getElementById("shelf").hidden = true;
       setStatus("Downloads", "");
-      if (downloadTimer) clearTimeout(downloadTimer);
-      watchDownloads();
+      refreshJobs();
     }
+
+    document.getElementById("shelf-open").addEventListener("click", () => openDownloads());
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "/" && document.activeElement !== input && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        input.focus();
+        input.select();
+      }
+      if (event.key === "Escape" && document.activeElement === input) {
+        input.blur();
+      }
+    });
 
     form.addEventListener("submit", (event) => {
       event.preventDefault();
@@ -531,6 +655,7 @@
     const initialQuery = initial.get("q") || "";
     if (initialQuery) input.value = initialQuery;
     openSite(initialQuery);
+    refreshJobs();
   </script>
 </body>
 </html>
