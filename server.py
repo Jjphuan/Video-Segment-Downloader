@@ -4,11 +4,12 @@ Local viewer for the configured sites.
 
     python server.py
 
-Set MISSAV_DOMAIN or JABLE_DOMAIN (or put them in a .env file next to this
-script). Missav home is {MISSAV_DOMAIN}/dm247/cn and search is
+Set MISSAV_DOMAIN, JABLE_DOMAIN, or SUPJAV_DOMAIN (or put them in a .env file
+next to this script). Missav home is {MISSAV_DOMAIN}/dm247/cn and search is
 {MISSAV_DOMAIN}/cn/search/{query}. Jable home is {JABLE_DOMAIN}/ and search is
-{JABLE_DOMAIN}/search/?q={query}. Every upstream GET sends that site's root
-as Origin and Referer.
+{JABLE_DOMAIN}/search/?q={query}. Supjav home is {SUPJAV_DOMAIN}/ and search
+is {SUPJAV_DOMAIN}/?s={query}. Every upstream GET sends that site's root as
+Origin and Referer.
 
 Requires: pip install requests
 """
@@ -100,6 +101,7 @@ def build_sites():
     """One entry per top-bar tab. Later tabs only need these fields filled in."""
     missav = root_domain(os.environ.get("MISSAV_DOMAIN", "https://missav.live"))
     jable = root_domain(os.environ.get("JABLE_DOMAIN", "https://jable.tv"))
+    supjav = root_domain(os.environ.get("SUPJAV_DOMAIN", "https://supjav.com"))
     return [
         {
             "id": "missav",
@@ -122,12 +124,15 @@ def build_sites():
             "enabled": bool(jable),
         },
         {
-            "id": "example-3",
-            "name": "Example 3",
-            "domain": "",
+            "id": "supjav",
+            "name": "SUPJAV",
+            "domain": supjav,
             "home": "/",
-            "search": "/search/{query}",
-            "enabled": False,
+            "search": "/?s={query}",
+            "watch": "/{slug}.html",
+            "page_style": "wordpress",
+            "page_size": 24,
+            "enabled": bool(supjav),
         },
         {
             "id": "example-4",
@@ -194,6 +199,8 @@ def site_page_url(site, query: str, page: int) -> str:
     if page > 1:
         if site.get("page_style") == "path":
             url = with_path_page(url, page)
+        elif site.get("page_style") == "wordpress":
+            url = with_wp_page(url, page)
         else:
             url = with_page(url, page)
     return url
@@ -499,20 +506,72 @@ def with_path_page(url: str, number: int) -> str:
     return urlunparse((parts.scheme, parts.netloc, path, parts.params, parts.query, ""))
 
 
-def uses_path_pages(site_domain: str) -> bool:
+_WP_PAGE_RE = re.compile(r"/page/(\d+)/?$", re.I)
+
+
+def wp_page_number(url: str) -> int:
+    match = _WP_PAGE_RE.search(urlparse(url).path or "/")
+    if not match:
+        return 1
+    number = int(match.group(1))
+    return number if number > 0 else 1
+
+
+def with_wp_page(url: str, number: int) -> str:
+    """Page 2 of / or /?s=q is /page/2/ with the query string kept."""
+    parts = urlparse(url)
+    path = re.sub(r"/page/\d+/?$", "/", parts.path or "/")
+    if not path.endswith("/"):
+        path += "/"
+    if number > 1:
+        path += f"page/{number}/"
+    return urlunparse((parts.scheme, parts.netloc, path, parts.params, parts.query, ""))
+
+
+def max_wp_page(url: str, text: str) -> int:
+    numbers = [wp_page_number(url)]
+    host = (urlparse(url).netloc or "").lower()
+    for raw in re.findall(r'href="([^"]+)"', text or "", re.I):
+        href = html.unescape(raw).split("#", 1)[0]
+        if href.startswith("http"):
+            other = urlparse(href)
+            if other.netloc and other.netloc.lower() != host:
+                continue
+            path = other.path
+        elif href.startswith("/"):
+            path = href.split("?", 1)[0]
+        else:
+            continue
+        match = _WP_PAGE_RE.search(path or "/")
+        if match:
+            numbers.append(int(match.group(1)))
+    return max(numbers) if numbers else 1
+
+
+def page_style_for(site_domain: str) -> str:
     entry = site_for_domain(site_domain)
-    return bool(entry and entry.get("page_style") == "path")
+    return str((entry or {}).get("page_style") or "")
+
+
+def uses_path_pages(site_domain: str) -> bool:
+    return page_style_for(site_domain) == "path"
 
 
 def list_page_number(url: str, site_domain: str) -> int:
-    if uses_path_pages(site_domain):
+    style = page_style_for(site_domain)
+    if style == "path":
         return path_page_number(url)
+    if style == "wordpress":
+        return wp_page_number(url)
     return page_number(url)
 
 
 def list_with_page(url: str, number: int, site_domain: str) -> str:
-    if uses_path_pages(site_domain):
+    style = page_style_for(site_domain)
+    if style == "path":
         return with_path_page(url, number)
+    if style == "wordpress":
+        return with_wp_page(url, number)
     return with_page(url, number)
 
 
@@ -540,8 +599,11 @@ def max_path_page(url: str, text: str) -> int:
 
 
 def max_list_page(url: str, text: str, site_domain: str) -> int:
-    if uses_path_pages(site_domain):
+    style = page_style_for(site_domain)
+    if style == "path":
         return max_path_page(url, text)
+    if style == "wordpress":
+        return max_wp_page(url, text)
     return max_result_page(url, text)
 
 
@@ -736,6 +798,8 @@ def cards_for_page(text: str, site: str) -> list:
     entry = site_for_domain(site)
     if entry and entry.get("id") == "jable":
         return extract_jable_cards(text, site, site_page_size(entry))
+    if entry and entry.get("id") == "supjav":
+        return extract_supjav_cards(text, site, site_page_size(entry))
     return extract_cards(text)
 
 
@@ -808,6 +872,125 @@ def jable_related(text: str, site: str, slug: str) -> list:
     return [item for item in extract_jable_cards(body, site, 16) if item["slug"].lower() != current]
 
 
+def extract_supjav_cards(text: str, site: str, limit: int) -> list:
+    """Cards inside div.post. Watch URLs are /{id}.html."""
+    root = (site or "").rstrip("/")
+    host = urlparse(root).netloc.lower()
+    items = []
+    seen = set()
+    parts = re.split(r'<div class="post">', text or "", flags=re.I)[1:]
+    for part in parts:
+        window = part[:8000]
+        href_match = re.search(
+            r'href="((?:https://[^"]+)?/(?:zh/|en/|ja/)?\d+\.html)"',
+            window,
+            re.I,
+        )
+        if not href_match:
+            continue
+        href = _abs_site_url(href_match.group(1), root)
+        parsed = urlparse(href)
+        if host and parsed.netloc.lower() not in ("", host):
+            continue
+        slug = video_slug(href)
+        if not slug or slug in seen:
+            continue
+        image_match = re.search(
+            r'<img\b[^>]*class="[^"]*\bthumb\b[^"]*"[^>]*src="([^"]+)"|'
+            r'<img\b[^>]*src="([^"]+)"[^>]*class="[^"]*\bthumb\b[^"]*"',
+            window,
+            re.I,
+        )
+        image = ""
+        if image_match:
+            image = html.unescape(image_match.group(1) or image_match.group(2) or "")
+        title_match = re.search(
+            r"<h3\b[^>]*>\s*<a\b[^>]*>(.*?)</a>",
+            window,
+            re.I | re.S,
+        )
+        title = _plain_text(title_match.group(1)) if title_match else ""
+        meta_match = re.search(
+            r'<div class="meta">\s*([^<]*)<span class="date">\s*([^<]*)</span>',
+            window,
+            re.I | re.S,
+        )
+        meta = ""
+        if meta_match:
+            meta = " · ".join(
+                bit for bit in (_plain_text(meta_match.group(1)), _plain_text(meta_match.group(2))) if bit
+            )
+        seen.add(slug)
+        items.append({
+            "href": href.split("#", 1)[0],
+            "img": image,
+            "title": title or slug,
+            "slug": slug,
+            "meta": meta,
+            "preview": "",
+        })
+        if len(items) >= limit:
+            break
+    return items
+
+
+def supjav_related(text: str, site: str, slug: str) -> list:
+    match = re.search(r"You May Also Like", text or "", re.I)
+    if not match:
+        return extract_supjav_cards(text, site, 16)
+    body = text[match.end():]
+    current = (slug or "").lower()
+    return [item for item in extract_supjav_cards(body, site, 16) if item["slug"].lower() != current]
+
+
+def extract_supjav_facts(text: str, site: str) -> list:
+    match = re.search(r'<div class="cats">', text or "", re.I)
+    if not match:
+        return []
+    window = text[match.end():match.end() + 4000]
+    close = window.lower().find("</div>")
+    if close >= 0:
+        window = window[:close]
+    items = []
+    seen = set()
+    root = (site or "").rstrip("/")
+    for tag in re.finditer(r'<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>', window, re.I | re.S):
+        href = _abs_site_url(tag.group(1), root)
+        path = urlparse(href).path.lower()
+        if not any(bit in path for bit in ("/category/", "/tag/", "/maker/", "/cast/")):
+            continue
+        label = _plain_text(tag.group(2))
+        if not label or label.lower() in seen:
+            continue
+        seen.add(label.lower())
+        items.append({"text": label, "href": href.split("#", 1)[0]})
+        if len(items) >= 12:
+            break
+    if not items:
+        return []
+    return [{"label": "Tags", "items": items}]
+
+
+def supjav_playlist(text: str, site: str) -> str:
+    """Resolve the first working server embed to a playlist URL."""
+    tokens = []
+    for raw in re.findall(r'class="btn-server[^"]*"[^>]*data-link="([^"]+)"', text or "", re.I):
+        token = html.unescape(raw).strip()
+        if _SUPJAV_TOKEN_RE.fullmatch(token) and token not in tokens:
+            tokens.append(token)
+    for token in tokens[:3]:
+        embed = f"{_SUPJAV_PLAYER}?c={quote(token[::-1], safe='')}"
+        try:
+            _status, body, content_type, _final = fetch_upstream(embed, "text/html", site)
+        except FetchError:
+            continue
+        html_text = decode_body(body, content_type)
+        playlist = find_m3u8(html_text)
+        if playlist:
+            return playlist
+    return ""
+
+
 def extract_jable_facts(text: str, site: str) -> list:
     """Tag links under the video title, not the header tag cloud."""
     mark = text.find("<h4")
@@ -835,6 +1018,9 @@ def extract_jable_facts(text: str, site: str) -> list:
 
 _VIDEO_PATH_RE = re.compile(r"/(?:dm\d+/)?cn/([^/]+)/?$", re.I)
 _JABLE_VIDEO_PATH_RE = re.compile(r"/videos/([^/]+)/?$", re.I)
+_SUPJAV_VIDEO_PATH_RE = re.compile(r"/(?:(?:zh|en|ja)/)?(\d+)\.html$", re.I)
+_SUPJAV_TOKEN_RE = re.compile(r"^[0-9a-f]{32,256}$", re.I)
+_SUPJAV_PLAYER = "https://lk1.supremejav.com/supjav.php"
 _PACKER_RE = re.compile(
     r"\}\(\s*'((?:\\'|[^'])*)'\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*'((?:\\'|[^'])*)'\.split\('\|'\)"
 )
@@ -842,8 +1028,12 @@ _M3U8_RE = re.compile(r"https?://[^\\'\"\s>]+\.m3u8[^\\'\"\s>]*", re.I)
 
 
 def video_slug(url: str) -> str:
-    """Slug from /cn/{title}, /dm{number}/cn/{title}, or /videos/{slug}/."""
+    """Slug from /cn/{title}, /videos/{slug}/, or /{id}.html."""
     path = unquote(urlparse(url).path)
+    html_match = _SUPJAV_VIDEO_PATH_RE.search(path)
+    if html_match:
+        slug = html_match.group(1).strip()
+        return slug if SLUG_RE.fullmatch(slug) else ""
     match = _VIDEO_PATH_RE.search(path) or _JABLE_VIDEO_PATH_RE.search(path)
     if not match:
         return ""
@@ -924,6 +1114,12 @@ def page_image(text: str) -> str:
             re.I,
         )
     if not match:
+        match = re.search(
+            r'class="player-wrap"[^>]*url\((https?://[^)]+)\)',
+            text,
+            re.I,
+        )
+    if not match:
         return ""
     return html.unescape(match.group(1)).strip()
 
@@ -957,7 +1153,7 @@ def render_result_cards(items, viewer_origin: str, token: str, site: str) -> str
         slug = item["slug"]
         selectable = bool(SLUG_RE.fullmatch(slug or ""))
         entry = site_for_domain(site)
-        if entry and entry.get("id") == "jable":
+        if entry and entry.get("id") in ("jable", "supjav"):
             watch = item.get("href") or (watch_page_url(site, slug) if selectable else "")
         elif selectable:
             watch = watch_page_url(site, slug)
@@ -965,7 +1161,7 @@ def render_result_cards(items, viewer_origin: str, token: str, site: str) -> str
             watch = item.get("href") or ""
         href = to_proxy(watch, watch, viewer_origin, token, site) if watch else ""
         preview_url = item.get("preview") or ""
-        if not preview_url and (not entry or entry.get("id") != "jable"):
+        if not preview_url and (not entry or entry.get("id") == "missav"):
             preview_url = f"https://d.surrit.com/{quote(slug, safe='-_.')}/preview.mp4"
         preview = to_proxy(preview_url, preview_url, viewer_origin, token, site) if preview_url else ""
         image = ""
@@ -1005,7 +1201,12 @@ def render_ordered_list(items, page_url: str, source_html: str, viewer_origin: s
     found = max_list_page(page_url, source_html, site)
     if found > current:
         last = min(found, MAX_LIST_PAGES)
-    elif len(items) >= page_cap and current < MAX_LIST_PAGES and not sections:
+    elif (
+        len(items) >= page_cap
+        and current < MAX_LIST_PAGES
+        and not sections
+        and page_style_for(site) not in ("wordpress",)
+    ):
         # The home page still accepts ?page= even when the HTML has no page links.
         last = current + 1
     else:
@@ -1236,7 +1437,8 @@ function bindCard(card) {{
   if (card.dataset.bound) return;
   card.dataset.bound = "1";
   const video = card.querySelector("video");
-  card.addEventListener("mouseenter", () => {{
+    card.addEventListener("mouseenter", () => {{
+    if (!card.dataset.preview) return;
     if (!video.getAttribute("src")) video.src = card.dataset.preview;
     const play = video.play();
     if (play) play.catch(() => {{}});
@@ -1837,13 +2039,13 @@ def render_watch_items(items, viewer_origin: str, token: str, site: str) -> str:
     for item in items:
         slug = item["slug"]
         entry = site_for_domain(site)
-        if entry and entry.get("id") == "jable":
+        if entry and entry.get("id") in ("jable", "supjav"):
             watch = item.get("href") or watch_page_url(site, slug)
         else:
             watch = watch_page_url(site, slug)
         href = to_proxy(watch, watch, viewer_origin, token, site)
         preview_url = item.get("preview") or ""
-        if not preview_url and (not entry or entry.get("id") != "jable"):
+        if not preview_url and (not entry or entry.get("id") == "missav"):
             preview_url = f"https://d.surrit.com/{quote(slug, safe='-_.')}/preview.mp4"
         preview = to_proxy(preview_url, preview_url, viewer_origin, token, site) if preview_url else ""
         image = ""
@@ -1887,7 +2089,7 @@ def render_video_page(
         src = to_proxy(image, image, viewer_origin, token, site)
         poster = f' poster="{html.escape(src, quote=True)}"'
         cover = f'<img alt="" src="{html.escape(src, quote=True)}">'
-    if site_id == "jable":
+    if site_id in ("jable", "supjav"):
         player = f'<div class="player">{cover}</div>'
     else:
         preview_url = f"https://d.surrit.com/{quote(slug, safe='-_.')}/preview.mp4"
@@ -1949,6 +2151,7 @@ def render_video_page(
 document.querySelectorAll("a[data-preview]").forEach((link) => {
   const video = link.querySelector("video");
   link.addEventListener("mouseenter", () => {
+    if (!link.dataset.preview) return;
     if (!video.getAttribute("src")) video.src = link.dataset.preview;
     const play = video.play();
     if (play) play.catch(() => {});
@@ -2371,14 +2574,8 @@ def doh_a_records(host: str):
 
 
 def dns_pins(host: str):
-    """Public IPs when local DNS does not match them."""
-    public = doh_a_records(host)
-    if not public:
-        return []
-    local = system_a_records(host)
-    if local and set(local) & set(public):
-        return []
-    return public
+    """Public A records for curl --resolve. Local DNS is often wrong here."""
+    return doh_a_records(host)
 
 
 def fetch_with_curl(url: str, accept: str, site: str, document: bool = False, pins=None):
@@ -2395,6 +2592,7 @@ def fetch_with_curl(url: str, accept: str, site: str, document: bool = False, pi
     command = [
         curl,
         "-sL",
+        "--ipv4",
         "--max-redirs",
         "10",
         "--max-filesize",
@@ -2497,7 +2695,6 @@ def fetch_upstream(url: str, accept: str, site: str):
             status, body, content_type, final_url = curled
             print(f"upstream {status} {urlparse(final_url).hostname} origin={site}")
             return status, body, content_type, final_url
-        raise FetchError("Could not connect to the host")
     for _ in range(10):
         assert_public_url(current)
         parts = urlparse(current)
@@ -3482,10 +3679,15 @@ class Handler(BaseHTTPRequestHandler):
             slug = video_slug(final_url)
             playlist = find_m3u8(text) if slug else ""
             matched = site_for_domain(site)
-            if slug and playlist:
+            if slug and not playlist and matched and matched.get("id") == "supjav":
+                playlist = supjav_playlist(text, site)
+            if slug and (playlist or (matched and matched.get("id") == "supjav")):
                 if matched and matched.get("id") == "jable":
                     side, bottom = [], jable_related(text, site, slug)
                     facts = extract_jable_facts(text, site)
+                elif matched and matched.get("id") == "supjav":
+                    side, bottom = [], supjav_related(text, site, slug)
+                    facts = extract_supjav_facts(text, site)
                 else:
                     side, bottom = fetch_recommendations(
                         text, site, slug, page_locale(text, final_url)
@@ -3495,7 +3697,7 @@ class Handler(BaseHTTPRequestHandler):
                     slug,
                     page_title(text, slug),
                     page_image(text),
-                    True,
+                    bool(playlist),
                     site_id_for_domain(site),
                     origin,
                     TOKEN,
@@ -3537,6 +3739,9 @@ class Handler(BaseHTTPRequestHandler):
                     if not sections and is_result_list(final_url, text, site):
                         items = cards_for_page(text, site)
                 elif is_result_list(final_url, text, site):
+                    items = cards_for_page(text, site)
+            elif matched and matched.get("id") == "supjav":
+                if is_result_list(final_url, text, site) or is_home:
                     items = cards_for_page(text, site)
             else:
                 people = extract_actresses(text) if on_search else []
