@@ -1,1 +1,3863 @@
-WILL_LOAD_FROM_FILE
+#!/usr/bin/env python3
+"""
+Local viewer for the configured sites.
+
+    python server.py
+
+Set MISSAV_DOMAIN, JABLE_DOMAIN, SUPJAV_DOMAIN, or PORN91_DOMAIN (or put them in a .env file
+next to this script). Missav home is {MISSAV_DOMAIN}/dm247/cn and search is
+{MISSAV_DOMAIN}/cn/search/{query}. Jable home is {JABLE_DOMAIN}/ and search is
+{JABLE_DOMAIN}/search/?q={query}. Supjav home is {SUPJAV_DOMAIN}/ and search
+is {SUPJAV_DOMAIN}/?s={query}. 91Porn home is {PORN91_DOMAIN}/ and search is {PORN91_DOMAIN}/search_result.php?search_id={query}&search_type=search_videos. Every upstream GET sends that site's root as
+Origin and Referer.
+
+Requires: pip install requests
+"""
+
+import argparse
+import hashlib
+import hmac
+import html
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse, urlunparse
+
+INDEX_PATH = Path(__file__).with_name("static") / "index.html"
+FAVICON_PATH = Path(__file__).with_name("static") / "favicon.svg"
+ENV_PATH = Path(__file__).with_name(".env")
+DOWNLOAD_DIR = Path(__file__).with_name("downloads")
+HLS_SCRIPT = Path(__file__).with_name("download_hls.py")
+SAVE_DIR = DOWNLOAD_DIR
+SAVE_LOCK = threading.Lock()
+TOKEN = secrets.token_urlsafe(24)
+SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,160}$")
+DOWNLOAD_JOBS = {}
+DOWNLOAD_ORDER = []
+DOWNLOAD_LOCK = threading.Lock()
+MAX_DOWNLOADS = 3
+MAX_RETRIES = 3
+MAX_BYTES = 20 * 1024 * 1024
+MAX_LIST_PAGES = 40
+PAGE_SIZE = 12
+TEXT_PREVIEW_BYTES = 2 * 1024 * 1024
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+)
+REDIRECTS = {301, 302, 303, 307, 308}
+_DOH_CACHE = {}
+_DOH_LOCK = threading.Lock()
+_DOH_TTL = 300
+_DOH_ENDPOINTS = (
+    "https://cloudflare-dns.com/dns-query?name={host}&type=A",
+    "https://dns.google/resolve?name={host}&type=A",
+)
+
+
+def read_env_file() -> None:
+    """Fill empty environment variables from a local .env file."""
+    if not ENV_PATH.is_file():
+        return
+    for line in ENV_PATH.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key:
+            os.environ.setdefault(key, value)
+
+
+def root_domain(value: str) -> str:
+    value = (value or "").strip().rstrip("/")
+    if not value:
+        return ""
+    if "://" not in value:
+        value = "https://" + value
+    parts = urlparse(value)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return ""
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+read_env_file()
+
+
+def build_sites():
+    """One entry per top-bar tab. Later tabs only need these fields filled in."""
+    missav = root_domain(os.environ.get("MISSAV_DOMAIN", "https://missav.live"))
+    jable = root_domain(os.environ.get("JABLE_DOMAIN", "https://jable.tv"))
+    supjav = root_domain(os.environ.get("SUPJAV_DOMAIN", "https://supjav.com"))
+    porn91 = root_domain(os.environ.get("PORN91_DOMAIN", "https://91porn.com"))
+    return [
+        {
+            "id": "missav",
+            "name": "MISSAV",
+            "domain": missav,
+            "home": "/dm247/cn",
+            "search": "/cn/search/{query}",
+            "watch": "/cn/{slug}",
+            "enabled": bool(missav),
+        },
+        {
+            "id": "jable",
+            "name": "JABLE",
+            "domain": jable,
+            "home": "/",
+            "search": "/search/?q={query}",
+            "watch": "/videos/{slug}/",
+            "page_style": "path",
+            "page_size": 24,
+            "enabled": bool(jable),
+        },
+        {
+            "id": "supjav",
+            "name": "SUPJAV",
+            "domain": supjav,
+            "home": "/",
+            "search": "/?s={query}",
+            "watch": "/{slug}.html",
+            "page_style": "wordpress",
+            "page_size": 24,
+            "enabled": bool(supjav),
+        },
+        {
+            "id": "91porn",
+            "name": "91PORN",
+            "domain": porn91,
+            "home": "/",
+            "search": "/search_result.php?search_id={query}&search_type=search_videos",
+            "watch": "/view_video.php?viewkey={slug}",
+            "enabled": bool(porn91),
+        },
+    ]
+
+
+SITES = build_sites()
+
+
+def site_by_id(site_id: str):
+    for site in SITES:
+        if site["id"] == site_id:
+            return site
+    return None
+
+
+def public_sites():
+    return [{"id": site["id"], "name": site["name"], "enabled": site["enabled"]} for site in SITES]
+
+
+def site_for_domain(domain: str):
+    domain = (domain or "").rstrip("/")
+    for site in SITES:
+        if (site.get("domain") or "").rstrip("/") == domain:
+            return site
+    return None
+
+
+def site_page_size(site) -> int:
+    try:
+        size = int((site or {}).get("page_size") or PAGE_SIZE)
+    except (TypeError, ValueError):
+        size = PAGE_SIZE
+    return max(1, min(size, 40))
+
+
+def watch_page_url(site_domain: str, slug: str) -> str:
+    """Video page for this site. Missav stays on /cn/{slug}."""
+    root = (site_domain or "").rstrip("/")
+    entry = site_for_domain(root)
+    template = (entry or {}).get("watch") or "/cn/{slug}"
+    path = template.replace("{slug}", quote(slug, safe="-_."))
+    if not path.startswith("/"):
+        path = "/" + path
+    return root + path
+
+
+def site_page_url(site, query: str, page: int) -> str:
+    """Home is {domain}{home}. Search is {domain}{search} with the query filled in."""
+    root = site["domain"].rstrip("/")
+    if query:
+        path = site["search"].replace("{query}", quote(query, safe=""))
+    else:
+        path = site["home"]
+    if not path.startswith("/"):
+        path = "/" + path
+    url = root + path
+    if page > 1:
+        if site.get("page_style") == "path":
+            url = with_path_page(url, page)
+        elif site.get("page_style") == "wordpress":
+            url = with_wp_page(url, page)
+        else:
+            url = with_page(url, page)
+    return url
+
+_SCRIPT_RE = re.compile(r"<script\b[^>]*>.*?</script\s*>", re.I | re.S)
+_STYLE_RE = re.compile(r"<style\b[^>]*>.*?</style\s*>", re.I | re.S)
+_BASE_RE = re.compile(r"<base\b[^>]*>", re.I)
+_HEAD_RE = re.compile(r"<head[^>]*>", re.I)
+_INTEGRITY_RE = re.compile(
+    r"""\s+integrity\s*=\s*(?:"[^"]*"|'[^']*')""",
+    re.I,
+)
+_CROSSORIGIN_RE = re.compile(
+    r"""\s+crossorigin(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]*))?""",
+    re.I,
+)
+_ATTR_RE = re.compile(
+    r"""(?P<attr>\b(?:href|src|action|poster|formaction|data-src|data-href))\s*=\s*(?P<q>["'])(?P<val>.*?)(?P=q)""",
+    re.I | re.S,
+)
+_ATTR_UNQUOTED_RE = re.compile(
+    r"""(?P<attr>\b(?:href|src|action|poster|formaction|data-src|data-href))\s*=\s*(?P<val>[^\s"'=<>`]+)""",
+    re.I,
+)
+_SRCSET_RE = re.compile(
+    r"""(?P<attr>\bsrcset)\s*=\s*(?P<q>["'])(?P<val>.*?)(?P=q)""",
+    re.I | re.S,
+)
+_STYLE_ATTR_RE = re.compile(
+    r"""(?P<attr>\bstyle)\s*=\s*(?P<q>["'])(?P<val>.*?)(?P=q)""",
+    re.I | re.S,
+)
+_CSS_URL_RE = re.compile(r"""url\(\s*(['"]?)(.*?)\1\s*\)""", re.I | re.S)
+_CSS_IMPORT_RE = re.compile(
+    r"""@import\s+(?!url\()(['"])([^'"]+)\1""",
+    re.I,
+)
+_CHARSET_RE = re.compile(r"""charset\s*=\s*['"]?([\w.-]+)""", re.I)
+_TOKEN_LOG_RE = re.compile(r"token=[^&\s]+")
+
+
+class FetchError(Exception):
+    pass
+
+
+def token_ok(got: str) -> bool:
+    if not got or len(got) != len(TOKEN):
+        return False
+    return hmac.compare_digest(got, TOKEN)
+
+
+def blocked_ip(ip: ipaddress._BaseAddress) -> bool:
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    ):
+        return True
+    if ip.version == 4 and ip in ipaddress.ip_network("100.64.0.0/10"):
+        return True
+    if ip.version == 6 and ip in ipaddress.ip_network("fc00::/7"):
+        return True
+    return False
+
+
+def assert_public_url(url: str) -> None:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise FetchError("Only http and https links are supported")
+    host = parsed.hostname
+    if not host:
+        raise FetchError("Link is missing a host")
+    lowered = host.lower().rstrip(".")
+    if lowered == "localhost" or lowered.endswith(
+        (".local", ".localhost", ".internal", ".localdomain")
+    ):
+        raise FetchError("That host is not allowed")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        literal = ipaddress.ip_address(lowered)
+        ips = [literal]
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(lowered, port, type=socket.SOCK_STREAM)
+        except socket.gaierror:
+            raise FetchError(f"Could not resolve {lowered}")
+        ips = []
+        for info in infos:
+            try:
+                ips.append(ipaddress.ip_address(info[4][0]))
+            except ValueError:
+                continue
+        if not ips:
+            raise FetchError(f"Could not resolve {lowered}")
+    for ip in ips:
+        if blocked_ip(ip):
+            raise FetchError("That host is not allowed")
+
+
+def root_origin(url: str) -> str:
+    """Scheme and host only, with no path. This is the Origin value."""
+    parts = urlparse(url.strip())
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise FetchError("Only http and https links are supported")
+    try:
+        host = parts.hostname.encode("idna").decode("ascii")
+    except UnicodeError:
+        raise FetchError("That host is not allowed")
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = f"{host}:{parts.port}" if parts.port else host
+    return f"{parts.scheme}://{netloc}"
+
+
+def clean_site_origin(value: str, fallback_url: str) -> str:
+    """Origin/Referer root. Defaults to the root of the searched link."""
+    value = (value or "").strip()
+    if not value:
+        origin = root_origin(fallback_url)
+    else:
+        if len(value) > 300 or "\r" in value or "\n" in value:
+            raise FetchError("Origin is not a valid link")
+        parts = urlparse(value)
+        if parts.username or parts.password or parts.query or parts.fragment:
+            raise FetchError("Origin is not a valid link")
+        if parts.path not in ("", "/"):
+            raise FetchError("Origin is not a valid link")
+        origin = root_origin(value)
+    assert_public_url(origin + "/")
+    return origin
+
+
+def to_proxy(raw: str, base: str, origin: str, token: str, site: str) -> str:
+    raw = (raw or "").strip()
+    if not raw:
+        return raw
+    lowered = raw.lower()
+    if lowered.startswith(("#", "javascript:", "mailto:", "data:", "blob:", "tel:", "about:")):
+        return raw
+    absolute = urljoin(base, raw)
+    parsed = urlparse(absolute)
+    if parsed.scheme not in ("http", "https"):
+        return raw
+    return (
+        f"{origin}/proxy?token={token}&origin={quote(site, safe='')}"
+        f"&url={quote(absolute, safe='')}"
+    )
+
+
+def rewrite_css(css: str, base: str, origin: str, token: str, site: str) -> str:
+    def repl_url(match):
+        q = match.group(1) or ""
+        raw = match.group(2).strip()
+        if not raw or raw.startswith("#") or raw.lower().startswith("data:"):
+            return match.group(0)
+        proxied = to_proxy(raw, base, origin, token, site)
+        return f"url({q}{proxied}{q})"
+
+    css = _CSS_URL_RE.sub(repl_url, css)
+
+    def repl_import(match):
+        q, raw = match.group(1), match.group(2)
+        return f"@import {q}{to_proxy(raw, base, origin, token, site)}{q}"
+
+    return _CSS_IMPORT_RE.sub(repl_import, css)
+
+
+def rewrite_attrs(text: str, base: str, origin: str, token: str, site: str) -> str:
+    text = _INTEGRITY_RE.sub("", text)
+    text = _CROSSORIGIN_RE.sub("", text)
+
+    def repl_style(match):
+        q = match.group("q")
+        val = html.unescape(match.group("val"))
+        new = rewrite_css(val, base, origin, token, site)
+        return f"style={q}{html.escape(new, quote=True)}{q}"
+
+    def repl_srcset(match):
+        q = match.group("q")
+        parts = []
+        for part in html.unescape(match.group("val")).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            bits = part.split()
+            bits[0] = to_proxy(bits[0], base, origin, token, site)
+            parts.append(" ".join(bits))
+        return f"srcset={q}{html.escape(', '.join(parts), quote=True)}{q}"
+
+    def repl_attr(match):
+        attr = match.group("attr")
+        q = match.group("q")
+        val = html.unescape(match.group("val")).strip()
+        new = to_proxy(val, base, origin, token, site)
+        return f"{attr}={q}{html.escape(new, quote=True)}{q}"
+
+    def repl_unquoted(match):
+        attr = match.group("attr")
+        val = html.unescape(match.group("val")).strip()
+        new = to_proxy(val, base, origin, token, site)
+        return f'{attr}="{html.escape(new, quote=True)}"'
+
+    text = _STYLE_ATTR_RE.sub(repl_style, text)
+    text = _SRCSET_RE.sub(repl_srcset, text)
+    text = _ATTR_RE.sub(repl_attr, text)
+    text = _ATTR_UNQUOTED_RE.sub(repl_unquoted, text)
+    return text
+
+
+def rewrite_script_block(block: str, base: str, origin: str, token: str, site: str) -> str:
+    match = re.match(r"(?is)(<script\b[^>]*>)(.*?)(</script\s*>)\Z", block)
+    if not match:
+        return block
+    opening = rewrite_attrs(match.group(1), base, origin, token, site)
+    return opening + match.group(2) + match.group(3)
+
+
+def rewrite_style_block(block: str, base: str, origin: str, token: str, site: str) -> str:
+    match = re.match(r"(?is)(<style\b[^>]*>)(.*?)(</style\s*>)\Z", block)
+    if not match:
+        return block
+    opening = rewrite_attrs(match.group(1), base, origin, token, site)
+    css = rewrite_css(match.group(2), base, origin, token, site)
+    return opening + css + match.group(3)
+
+
+def prepare_html(text: str, base: str, origin: str, token: str, site: str) -> str:
+    """Rewrite resource links so the browser loads them through this viewer."""
+    text = _BASE_RE.sub("", text)
+    scripts = []
+    styles = []
+
+    def hold_script(match):
+        scripts.append(match.group(0))
+        return f"\x00S{len(scripts) - 1}\x00"
+
+    def hold_style(match):
+        styles.append(match.group(0))
+        return f"\x00C{len(styles) - 1}\x00"
+
+    text = _SCRIPT_RE.sub(hold_script, text)
+    text = _STYLE_RE.sub(hold_style, text)
+    text = rewrite_attrs(text, base, origin, token, site)
+    for i, block in enumerate(styles):
+        text = text.replace(
+            f"\x00C{i}\x00",
+            rewrite_style_block(block, base, origin, token, site),
+        )
+    for i, block in enumerate(scripts):
+        text = text.replace(
+            f"\x00S{i}\x00",
+            rewrite_script_block(block, base, origin, token, site),
+        )
+    base_tag = f'<base href="{html.escape(base, quote=True)}">'
+    head = _HEAD_RE.search(text)
+    if head:
+        return text[: head.end()] + base_tag + text[head.end() :]
+    return base_tag + text
+
+
+_CARD_MARK_RE = re.compile(r'class=["\']thumbnail group["\']', re.I)
+_DURATION_RE = re.compile(r"(?<!\d)(\d{1,2}:\d{2}(?::\d{2})?)(?!\d)")
+
+
+def with_page(url: str, number: int) -> str:
+    parts = urlparse(url)
+    query = parse_qs(parts.query, keep_blank_values=True)
+    query["page"] = [str(number)]
+    encoded = urlencode([(key, value) for key, values in query.items() for value in values])
+    return urlunparse((parts.scheme, parts.netloc, parts.path, parts.params, encoded, ""))
+
+
+def page_number(url: str) -> int:
+    raw = (parse_qs(urlparse(url).query).get("page") or ["1"])[0]
+    return int(raw) if raw.isdigit() and int(raw) > 0 else 1
+
+
+def _strip_path_page(path: str) -> str:
+    path = path or "/"
+    path = re.sub(r"/(\d+)/?$", "/", path)
+    if not path.endswith("/"):
+        path += "/"
+    return path
+
+
+def path_page_number(url: str) -> int:
+    match = re.search(r"/(\d+)/?$", urlparse(url).path or "/")
+    if not match:
+        return 1
+    number = int(match.group(1))
+    return number if number > 0 else 1
+
+
+def with_path_page(url: str, number: int) -> str:
+    """Page 2 of /latest-updates/ is /latest-updates/2/. The query string stays."""
+    parts = urlparse(url)
+    path = _strip_path_page(parts.path)
+    if number > 1:
+        path += str(number) + "/"
+    return urlunparse((parts.scheme, parts.netloc, path, parts.params, parts.query, ""))
+
+
+_WP_PAGE_RE = re.compile(r"/page/(\d+)/?$", re.I)
+
+
+def wp_page_number(url: str) -> int:
+    match = _WP_PAGE_RE.search(urlparse(url).path or "/")
+    if not match:
+        return 1
+    number = int(match.group(1))
+    return number if number > 0 else 1
+
+
+def with_wp_page(url: str, number: int) -> str:
+    """Page 2 of / or /?s=q is /page/2/ with the query string kept."""
+    parts = urlparse(url)
+    path = re.sub(r"/page/\d+/?$", "/", parts.path or "/")
+    if not path.endswith("/"):
+        path += "/"
+    if number > 1:
+        path += f"page/{number}/"
+    return urlunparse((parts.scheme, parts.netloc, path, parts.params, parts.query, ""))
+
+
+def max_wp_page(url: str, text: str) -> int:
+    numbers = [wp_page_number(url)]
+    host = (urlparse(url).netloc or "").lower()
+    for raw in re.findall(r'href="([^"]+)"', text or "", re.I):
+        href = html.unescape(raw).split("#", 1)[0]
+        if href.startswith("http"):
+            other = urlparse(href)
+            if other.netloc and other.netloc.lower() != host:
+                continue
+            path = other.path
+        elif href.startswith("/"):
+            path = href.split("?", 1)[0]
+        else:
+            continue
+        match = _WP_PAGE_RE.search(path or "/")
+        if match:
+            numbers.append(int(match.group(1)))
+    return max(numbers) if numbers else 1
+
+
+def page_style_for(site_domain: str) -> str:
+    entry = site_for_domain(site_domain)
+    return str((entry or {}).get("page_style") or "")
+
+
+def uses_path_pages(site_domain: str) -> bool:
+    return page_style_for(site_domain) == "path"
+
+
+def list_page_number(url: str, site_domain: str) -> int:
+    style = page_style_for(site_domain)
+    if style == "path":
+        return path_page_number(url)
+    if style == "wordpress":
+        return wp_page_number(url)
+    return page_number(url)
+
+
+def list_with_page(url: str, number: int, site_domain: str) -> str:
+    style = page_style_for(site_domain)
+    if style == "path":
+        return with_path_page(url, number)
+    if style == "wordpress":
+        return with_wp_page(url, number)
+    return with_page(url, number)
+
+
+def max_path_page(url: str, text: str) -> int:
+    parts = urlparse(url)
+    base = _strip_path_page(parts.path)
+    numbers = [path_page_number(url)]
+    for raw in re.findall(r'href="([^"]+)"', text, re.I):
+        href = html.unescape(raw).split("#", 1)[0]
+        if href.startswith("http"):
+            other = urlparse(href)
+            if other.netloc and other.netloc.lower() != (parts.netloc or "").lower():
+                continue
+            path = other.path
+        elif href.startswith("/"):
+            path = href.split("?", 1)[0]
+        else:
+            continue
+        if _strip_path_page(path) != base:
+            continue
+        match = re.search(r"/(\d+)/?$", path)
+        if match:
+            numbers.append(int(match.group(1)))
+    return max(numbers) if numbers else 1
+
+
+def max_list_page(url: str, text: str, site_domain: str) -> int:
+    style = page_style_for(site_domain)
+    if style == "path":
+        return max_path_page(url, text)
+    if style == "wordpress":
+        return max_wp_page(url, text)
+    return max_result_page(url, text)
+
+
+def max_result_page(url: str, text: str) -> int:
+    numbers = [int(n) for n in re.findall(r"[?&](?:amp;)?page=(\d+)", text)]
+    numbers.append(page_number(url))
+    return max(numbers) if numbers else 1
+
+
+def is_result_list(url: str, text: str, site: str = "") -> bool:
+    """A listing page, including the home page. A single video URL is not one."""
+    if video_slug(url):
+        return False
+    return len(cards_for_page(text, site)) >= 2
+
+
+_ACTRESS_UL_RE = re.compile(
+    r'<ul class="mx-auto grid grid-cols-2[^"]*"[^>]*>(.*?)</ul>',
+    re.I | re.S,
+)
+
+
+def extract_actresses(text: str):
+    """Round portrait row that some search pages place above the videos."""
+    match = _ACTRESS_UL_RE.search(text)
+    if not match:
+        return []
+    items = []
+    for part in re.split(r"<li\b", match.group(1), flags=re.I)[1:]:
+        href_match = re.search(r'href="(https?://[^"]*?/actresses/[^"]+)"', part, re.I)
+        if not href_match:
+            continue
+        image_match = re.search(
+            r'(?:data-src|src)="(https?://[^"]+\.(?:jpg|jpeg|png|webp)(?:\?[^"]*)?)"',
+            part,
+            re.I,
+        )
+        name_match = re.search(r"<h4\b[^>]*>(.*?)</h4>", part, re.I | re.S)
+        meta_match = re.search(r"<p\b[^>]*>(.*?)</p>", part, re.I | re.S)
+        name = html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", name_match.group(1) if name_match else ""))).strip()
+        meta = html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", meta_match.group(1) if meta_match else ""))).strip()
+        initial = ""
+        if not image_match:
+            letter = re.search(r'text-center">\s*([^<]+?)\s*<', part, re.I)
+            initial = html.unescape(letter.group(1)).strip() if letter else name[:1]
+        items.append({
+            "href": html.unescape(href_match.group(1)),
+            "img": image_match.group(1) if image_match else "",
+            "title": name,
+            "meta": meta,
+            "initial": initial,
+        })
+    return items
+
+
+def extract_cards(text: str):
+    items = []
+    marks = [match.start() for match in _CARD_MARK_RE.finditer(text)]
+    for index, start in enumerate(marks):
+        end = marks[index + 1] if index + 1 < len(marks) else start + 8000
+        part = text[start:end]
+        href = ""
+        slug = ""
+        for tag in re.finditer(r"<a\b([^>]*)>", part, re.I):
+            attrs = tag.group(1)
+            href_match = re.search(r'\bhref="(https?://[^"]+)"', attrs, re.I)
+            alt_match = re.search(r'\balt="([^"]*)"', attrs, re.I)
+            if href_match and not href:
+                href = html.unescape(href_match.group(1))
+            if href_match and alt_match:
+                href = html.unescape(href_match.group(1))
+                slug = html.unescape(alt_match.group(1)).strip()
+                break
+        if not href:
+            continue
+        if not slug:
+            slug = urlparse(href).path.rstrip("/").split("/")[-1]
+        image_match = re.search(
+            r'data-src="(https?://[^"]+\.(?:jpg|jpeg|png|webp)(?:\?[^"]*)?)"',
+            part,
+            re.I,
+        )
+        alts = [
+            html.unescape(value).strip()
+            for value in re.findall(r'\balt="([^"]*)"', part, re.I)
+            if value.strip() and value.strip() != slug
+        ]
+        if "-" not in slug or not SLUG_RE.fullmatch(slug) or not image_match:
+            continue
+        duration = _DURATION_RE.search(re.sub(r"<[^>]+>", " ", part))
+        items.append({
+            "href": href,
+            "img": image_match.group(1),
+            "title": max(alts, key=len) if alts else slug,
+            "slug": slug,
+            "meta": duration.group(1) if duration else "",
+        })
+    return items[:PAGE_SIZE]
+
+
+def _plain_text(fragment: str) -> str:
+    return html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", fragment or ""))).strip()
+
+
+def _abs_site_url(href: str, site: str) -> str:
+    href = html.unescape(href or "").strip()
+    root = (site or "").rstrip("/")
+    if href.startswith("//"):
+        return "https:" + href
+    if href.startswith("/"):
+        return root + href
+    return href
+
+
+_JABLE_IMG_RE = re.compile(
+    r'(?P<attr>data-src|\bsrc)="(?P<url>https?://[^"]+\.(?:jpg|jpeg|png|webp)(?:\?[^"]*)?)"',
+    re.I,
+)
+
+
+def _jable_cover_url(window: str) -> str:
+    """Prefer the lazy-load cover. src is often a blank placeholder."""
+    found = []
+    for match in _JABLE_IMG_RE.finditer(window or ""):
+        url = html.unescape(match.group("url"))
+        found.append((match.group("attr").lower(), url))
+    for attr, url in found:
+        if attr == "data-src" and "placeholder" not in url.lower():
+            return url
+    for _attr, url in found:
+        if "placeholder" not in url.lower():
+            return url
+    return found[0][1] if found else ""
+
+
+def extract_jable_cards(text: str, site: str, limit: int) -> list:
+    """Cards inside .video-img-box. Ads and tag links are not videos."""
+    root = (site or "").rstrip("/")
+    host = urlparse(root).netloc.lower()
+    items = []
+    seen = set()
+    parts = re.split(r'<div class="video-img-box\b', text or "", flags=re.I)[1:]
+    for part in parts:
+        window = part[:12000]
+        href_match = re.search(r'href="([^"]*?/videos/[^"]+)"', window, re.I)
+        if not href_match:
+            continue
+        href = _abs_site_url(href_match.group(1), root)
+        parsed = urlparse(href)
+        if host and parsed.netloc.lower() != host:
+            continue
+        slug_match = re.search(r"/videos/([^/?#]+)/?", parsed.path, re.I)
+        if not slug_match:
+            continue
+        slug = unquote(slug_match.group(1)).strip()
+        if "-" not in slug or not SLUG_RE.fullmatch(slug) or slug.lower() in seen:
+            continue
+        image = _jable_cover_url(window)
+        if not image:
+            continue
+        title_match = re.search(
+            r'<h6\b[^>]*class="[^"]*\btitle\b[^"]*"[^>]*>(.*?)</h6>',
+            window,
+            re.I | re.S,
+        )
+        title = _plain_text(title_match.group(1)) if title_match else ""
+        label = re.search(
+            r'class="label"[^>]*>\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*<',
+            window,
+            re.I,
+        )
+        preview_match = re.search(
+            r'(?:data-preview|data-src)="(https?://[^"]+\.mp4[^"]*)"',
+            window,
+            re.I,
+        )
+        seen.add(slug.lower())
+        items.append({
+            "href": href.split("#", 1)[0],
+            "img": image,
+            "title": title or slug,
+            "slug": slug,
+            "meta": label.group(1) if label else "",
+            "preview": html.unescape(preview_match.group(1)) if preview_match else "",
+        })
+        if len(items) >= limit:
+            break
+    return items
+
+
+def cards_for_page(text: str, site: str) -> list:
+    entry = site_for_domain(site)
+    if entry and entry.get("id") == "jable":
+        return extract_jable_cards(text, site, site_page_size(entry))
+    if entry and entry.get("id") == "supjav":
+        return extract_supjav_cards(text, site, site_page_size(entry))
+    return extract_cards(text)
+
+
+_JABLE_NAV_TITLES = {"選片", "衣著", "身材", "交合", "玩法", "劇情", "角色", "地點", "雜項"}
+
+
+def _heading_before(text: str, pos: int) -> str:
+    window = text[max(0, pos - 900):pos]
+    found = list(re.finditer(r"<h[2-4]\b[^>]*>(.*?)</h[2-4]>", window, re.I | re.S))
+    if not found:
+        return ""
+    title = _plain_text(found[-1].group(1))
+    if not title or len(title) > 32 or title in _JABLE_NAV_TITLES:
+        return ""
+    return title
+
+
+def extract_jable_home(text: str, site: str) -> list:
+    """Video rows already on the home page. Each 更多 link opens that list."""
+    sections = []
+    matches = list(re.finditer(
+        r'<a\b[^>]*href="([^"]+)"[^>]*>\s*更多(?:\s|<)',
+        text or "",
+        re.I,
+    ))
+    used = set()
+    for index, match in enumerate(matches):
+        href = _abs_site_url(match.group(1), site)
+        parsed = urlparse(href)
+        root_host = urlparse((site or "").rstrip("/")).netloc.lower()
+        if root_host and parsed.netloc.lower() not in ("", root_host):
+            continue
+        path = parsed.path or "/"
+        if path.rstrip("/") in ("/categories", "/tags", "/models"):
+            continue
+        end = matches[index + 1].start() if index + 1 < len(matches) else match.end() + 25000
+        after = text[match.end():end]
+        before = text[max(0, match.start() - 20000):match.start()]
+        cards = extract_jable_cards(after, site, 12)
+        if len(cards) < 2:
+            cards = extract_jable_cards(before, site, 12)
+        if len(cards) < 2:
+            continue
+        key = tuple(item["slug"].lower() for item in cards[:3])
+        if key in used:
+            continue
+        used.add(key)
+        title = _heading_before(text, match.start())
+        if not title:
+            title = path.strip("/").replace("-", " ") or "Videos"
+        sections.append({
+            "title": title,
+            "items": cards,
+            "more_href": href.split("#", 1)[0],
+        })
+        if len(sections) >= 6:
+            break
+    return sections
+
+
+def jable_related(text: str, site: str, slug: str) -> list:
+    match = re.search(r"<h2\b[^>]*>[^<]*猜你喜歡[^<]*</h2>", text or "", re.I)
+    if not match:
+        return []
+    body = text[match.end():match.end() + 40000]
+    nxt = re.search(r"<h2\b", body, re.I)
+    if nxt:
+        body = body[:nxt.start()]
+    current = (slug or "").lower()
+    return [item for item in extract_jable_cards(body, site, 16) if item["slug"].lower() != current]
+
+
+def extract_supjav_cards(text: str, site: str, limit: int) -> list:
+    """Cards inside div.post. Watch URLs are /{id}.html."""
+    root = (site or "").rstrip("/")
+    host = urlparse(root).netloc.lower()
+    items = []
+    seen = set()
+    parts = re.split(r'<div class="post">', text or "", flags=re.I)[1:]
+    for part in parts:
+        window = part[:8000]
+        href_match = re.search(
+            r'href="((?:https://[^"]+)?/(?:zh/|en/|ja/)?\d+\.html)"',
+            window,
+            re.I,
+        )
+        if not href_match:
+            continue
+        href = _abs_site_url(href_match.group(1), root)
+        parsed = urlparse(href)
+        if host and parsed.netloc.lower() not in ("", host):
+            continue
+        slug = video_slug(href)
+        if not slug or slug in seen:
+            continue
+        image_match = re.search(
+            r'<img\b[^>]*class="[^"]*\bthumb\b[^"]*"[^>]*src="([^"]+)"|'
+            r'<img\b[^>]*src="([^"]+)"[^>]*class="[^"]*\bthumb\b[^"]*"',
+            window,
+            re.I,
+        )
+        image = ""
+        if image_match:
+            image = html.unescape(image_match.group(1) or image_match.group(2) or "")
+        title_match = re.search(
+            r"<h3\b[^>]*>\s*<a\b[^>]*>(.*?)</a>",
+            window,
+            re.I | re.S,
+        )
+        title = _plain_text(title_match.group(1)) if title_match else ""
+        meta_match = re.search(
+            r'<div class="meta">\s*([^<]*)<span class="date">\s*([^<]*)</span>',
+            window,
+            re.I | re.S,
+        )
+        meta = ""
+        if meta_match:
+            meta = " · ".join(
+                bit for bit in (_plain_text(meta_match.group(1)), _plain_text(meta_match.group(2))) if bit
+            )
+        seen.add(slug)
+        items.append({
+            "href": href.split("#", 1)[0],
+            "img": image,
+            "title": title or slug,
+            "slug": slug,
+            "meta": meta,
+            "preview": "",
+        })
+        if len(items) >= limit:
+            break
+    return items
+
+
+def supjav_related(text: str, site: str, slug: str) -> list:
+    match = re.search(r"You May Also Like", text or "", re.I)
+    if not match:
+        return extract_supjav_cards(text, site, 16)
+    body = text[match.end():]
+    current = (slug or "").lower()
+    return [item for item in extract_supjav_cards(body, site, 16) if item["slug"].lower() != current]
+
+
+def extract_supjav_facts(text: str, site: str) -> list:
+    match = re.search(r'<div class="cats">', text or "", re.I)
+    if not match:
+        return []
+    window = text[match.end():match.end() + 4000]
+    close = window.lower().find("</div>")
+    if close >= 0:
+        window = window[:close]
+    items = []
+    seen = set()
+    root = (site or "").rstrip("/")
+    for tag in re.finditer(r'<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>', window, re.I | re.S):
+        href = _abs_site_url(tag.group(1), root)
+        path = urlparse(href).path.lower()
+        if not any(bit in path for bit in ("/category/", "/tag/", "/maker/", "/cast/")):
+            continue
+        label = _plain_text(tag.group(2))
+        if not label or label.lower() in seen:
+            continue
+        seen.add(label.lower())
+        items.append({"text": label, "href": href.split("#", 1)[0]})
+        if len(items) >= 12:
+            break
+    if not items:
+        return []
+    return [{"label": "Tags", "items": items}]
+
+
+def supjav_playlist(text: str, site: str) -> str:
+    """Resolve the first working server embed to a playlist URL."""
+    tokens = []
+    for raw in re.findall(r'class="btn-server[^"]*"[^>]*data-link="([^"]+)"', text or "", re.I):
+        token = html.unescape(raw).strip()
+        if _SUPJAV_TOKEN_RE.fullmatch(token) and token not in tokens:
+            tokens.append(token)
+    for token in tokens[:3]:
+        embed = f"{_SUPJAV_PLAYER}?c={quote(token[::-1], safe='')}"
+        try:
+            _status, body, content_type, _final = fetch_upstream(embed, "text/html", site)
+        except FetchError:
+            continue
+        html_text = decode_body(body, content_type)
+        playlist = find_m3u8(html_text)
+        if playlist:
+            return playlist
+    return ""
+
+
+def extract_jable_facts(text: str, site: str) -> list:
+    """Tag links under the video title, not the header tag cloud."""
+    mark = text.find("<h4")
+    if mark < 0:
+        return []
+    window = text[mark:mark + 12000]
+    items = []
+    seen = set()
+    for match in re.finditer(r'<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>', window, re.I | re.S):
+        href = _abs_site_url(match.group(1), site)
+        path = urlparse(href).path.lower()
+        if "/tags/" not in path and "/categories/" not in path:
+            continue
+        label = _plain_text(match.group(2))
+        if not label or len(label) > 24 or label in seen:
+            continue
+        seen.add(label)
+        items.append({"text": label, "href": href.split("#", 1)[0]})
+        if len(items) >= 24:
+            break
+    if not items:
+        return []
+    return [{"label": "標籤", "items": items}]
+
+
+_VIDEO_PATH_RE = re.compile(r"/(?:dm\d+/)?cn/([^/]+)/?$", re.I)
+_JABLE_VIDEO_PATH_RE = re.compile(r"/videos/([^/]+)/?$", re.I)
+_SUPJAV_VIDEO_PATH_RE = re.compile(r"/(?:(?:zh|en|ja)/)?(\d+)\.html$", re.I)
+_SUPJAV_TOKEN_RE = re.compile(r"^[0-9a-f]{32,256}$", re.I)
+_SUPJAV_PLAYER = "https://lk1.supremejav.com/supjav.php"
+_PACKER_RE = re.compile(
+    r"\}\(\s*'((?:\\'|[^'])*)'\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*'((?:\\'|[^'])*)'\.split\('\|'\)"
+)
+_M3U8_RE = re.compile(r"https?://[^\\'\"\s>]+\.m3u8[^\\'\"\s>]*", re.I)
+
+
+def video_slug(url: str) -> str:
+    """Slug from /cn/{title}, /videos/{slug}/, or /{id}.html."""
+    path = unquote(urlparse(url).path)
+    html_match = _SUPJAV_VIDEO_PATH_RE.search(path)
+    if html_match:
+        slug = html_match.group(1).strip()
+        return slug if SLUG_RE.fullmatch(slug) else ""
+    match = _VIDEO_PATH_RE.search(path) or _JABLE_VIDEO_PATH_RE.search(path)
+    if not match:
+        return ""
+    slug = match.group(1).strip()
+    if "-" not in slug or not SLUG_RE.fullmatch(slug):
+        return ""
+    return slug
+
+
+def _unpack_packer(payload: str, radix: int, keywords: str) -> str:
+    words = keywords.split("|")
+
+    def repl(match):
+        token = match.group(0)
+        try:
+            index = int(token, radix)
+        except ValueError:
+            return token
+        if 0 <= index < len(words) and words[index]:
+            return words[index]
+        return token
+
+    return re.sub(r"[0-9A-Za-z]+", repl, payload)
+
+
+def find_m3u8(text: str) -> str:
+    """First playlist URL on a video page. Master playlist wins over a variant."""
+    found = []
+    for match in _PACKER_RE.finditer(text):
+        radix = int(match.group(2))
+        if not 2 <= radix <= 36:
+            continue
+        unpacked = _unpack_packer(match.group(1), radix, match.group(4))
+        found.extend(_M3U8_RE.findall(unpacked))
+    found.extend(_M3U8_RE.findall(text))
+    ordered = []
+    for raw in found:
+        url = html.unescape(raw.replace("\\/", "/")).strip()
+        parsed = urlparse(url)
+        if parsed.scheme in ("http", "https") and parsed.netloc and url not in ordered:
+            ordered.append(url)
+    for url in ordered:
+        if urlparse(url).path.lower().endswith("playlist.m3u8"):
+            return url
+    return ordered[0] if ordered else ""
+
+
+def page_title(text: str, fallback: str) -> str:
+    match = re.search(
+        r'<meta[^>]+property=["\']og:title["\'][^>]*content=["\']([^"\']*)["\']',
+        text,
+        re.I,
+    )
+    if not match:
+        match = re.search(
+            r'<meta[^>]+content=["\']([^"\']*)["\'][^>]+property=["\']og:title["\']',
+            text,
+            re.I,
+        )
+    if not match:
+        match = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
+    if not match:
+        return fallback
+    title = html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", match.group(1)))).strip()
+    return title or fallback
+
+
+def page_image(text: str) -> str:
+    match = re.search(
+        r'<meta[^>]+property=["\']og:image["\'][^>]*content=["\']([^"\']+)["\']',
+        text,
+        re.I,
+    )
+    if not match:
+        match = re.search(
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']',
+            text,
+            re.I,
+        )
+    if not match:
+        match = re.search(
+            r'class="player-wrap"[^>]*url\((https?://[^)]+)\)',
+            text,
+            re.I,
+        )
+    if not match:
+        return ""
+    return html.unescape(match.group(1)).strip()
+
+
+def site_id_for_domain(domain: str) -> str:
+    domain = (domain or "").rstrip("/")
+    for site in SITES:
+        if (site.get("domain") or "").rstrip("/") == domain:
+            return site["id"]
+    return ""
+
+
+def split_card_meta(meta: str):
+    """Duration stays on the thumbnail. Any other note stays under the title."""
+    text = re.sub(r"\s+", " ", meta or "").strip()
+    if not text:
+        return "", ""
+    clock = ""
+    flags = []
+    for bit in (part.strip() for part in text.split("·")):
+        if bit and not clock and re.fullmatch(r"\d{1,3}:\d{2}(?::\d{2})?", bit):
+            clock = bit
+        elif bit:
+            flags.append(bit)
+    return clock, " · ".join(flags)
+
+
+def render_result_cards(items, viewer_origin: str, token: str, site: str) -> str:
+    rows = []
+    for item in items:
+        slug = item["slug"]
+        selectable = bool(SLUG_RE.fullmatch(slug or ""))
+        entry = site_for_domain(site)
+        if entry and entry.get("id") in ("jable", "supjav"):
+            watch = item.get("href") or (watch_page_url(site, slug) if selectable else "")
+        elif selectable:
+            watch = watch_page_url(site, slug)
+        else:
+            watch = item.get("href") or ""
+        href = to_proxy(watch, watch, viewer_origin, token, site) if watch else ""
+        preview_url = item.get("preview") or ""
+        if not preview_url and (not entry or entry.get("id") == "missav"):
+            preview_url = f"https://d.surrit.com/{quote(slug, safe='-_.')}/preview.mp4"
+        preview = to_proxy(preview_url, preview_url, viewer_origin, token, site) if preview_url else ""
+        image = ""
+        if item.get("img"):
+            src = to_proxy(item["img"], item["img"], viewer_origin, token, site)
+            image = f'<img alt="" src="{html.escape(src, quote=True)}">'
+        title = html.escape(item.get("title") or slug)
+        clock, flag = split_card_meta(item.get("meta") or "")
+        duration = f'<span class="time">{html.escape(clock)}</span>' if clock else ""
+        meta = f'<span class="meta">{html.escape(flag)}</span>' if flag else ""
+        pick = '<button type="button" class="pick" aria-pressed="false" aria-label="Select"></button>' if selectable else ""
+        inner = (
+            "<span class=\"thumb\">{image}<video muted loop playsinline preload=\"none\"></video>"
+            "{duration}<span class=\"badge\" hidden></span></span>"
+            "<span class=\"title\">{title}</span>{meta}"
+        ).format(image=image, duration=duration, title=title, meta=meta)
+        if href:
+            body = f'<a class="view" href="{html.escape(href, quote=True)}">{inner}</a>'
+        else:
+            body = f'<div class="view">{inner}</div>'
+        rows.append(
+            "<li class=\"card\" data-slug=\"{slug}\" data-preview=\"{preview}\">{body}{pick}</li>".format(
+                slug=html.escape(slug, quote=True),
+                preview=html.escape(preview, quote=True),
+                body=body,
+                pick=pick,
+            )
+        )
+    return "".join(rows)
+
+
+def render_ordered_list(items, page_url: str, source_html: str, viewer_origin: str, token: str, site: str, people=None, sections=None) -> str:
+    people = people or []
+    entry = site_for_domain(site)
+    page_cap = site_page_size(entry)
+    current = list_page_number(page_url, site)
+    found = max_list_page(page_url, source_html, site)
+    if found > current:
+        last = min(found, MAX_LIST_PAGES)
+    elif (
+        len(items) >= page_cap
+        and current < MAX_LIST_PAGES
+        and not sections
+        and page_style_for(site) not in ("wordpress",)
+    ):
+        # The home page still accepts ?page= even when the HTML has no page links.
+        last = current + 1
+    else:
+        last = current
+    people_rows = []
+    for person in people:
+        href = to_proxy(person["href"], person["href"], viewer_origin, token, site)
+        if person["img"]:
+            src = to_proxy(person["img"], person["img"], viewer_origin, token, site)
+            face = f'<img alt="" src="{html.escape(src, quote=True)}">'
+        else:
+            face = f'<span class="letter">{html.escape(person["initial"] or "?")}</span>'
+        meta = f'<span class="count">{html.escape(person["meta"])}</span>' if person["meta"] else ""
+        people_rows.append(
+            "<li><a href=\"{href}\"><span class=\"avatar\">{face}</span>"
+            "<span class=\"name\">{title}</span>{meta}</a></li>".format(
+                href=html.escape(href, quote=True),
+                face=face,
+                title=html.escape(person["title"]),
+                meta=meta,
+            )
+        )
+    people_html = f'<ul class="people">{"".join(people_rows)}</ul>' if people_rows else ""
+    cards_html = render_result_cards(items, viewer_origin, token, site)
+
+    def page_anchor(number, label):
+        target = list_with_page(page_url, number, site)
+        href = to_proxy(target, target, viewer_origin, token, site)
+        return f'<a class="page" href="{html.escape(href, quote=True)}">{html.escape(label)}</a>'
+
+    nav = []
+    if items:
+        if current > 1:
+            nav.append(page_anchor(current - 1, "Previous"))
+        nav.append(f'<span class="here">Page {current}</span>')
+        if last > current:
+            nav.append(page_anchor(current + 1, "Next"))
+        summary = f"{len(items)} videos · page {current}"
+    elif sections:
+        summary = "Home"
+    else:
+        summary = f"{len(people)} results"
+    nav_html = "".join(nav)
+    site_id = site_id_for_domain(site)
+    batch = ""
+    if (items or sections) and site_id:
+        batch = (
+            f'<button type="button" id="download-selected" data-site="{html.escape(site_id, quote=True)}" hidden>'
+            'Download selected</button><span id="batch-note"></span>'
+        )
+    section_blocks = []
+    for section in sections or []:
+        block_cards = render_result_cards(section.get("items") or [], viewer_origin, token, site)
+        if not block_cards:
+            continue
+        more = ""
+        more_href = section.get("more_href") or ""
+        if more_href:
+            proxied = to_proxy(more_href, more_href, viewer_origin, token, site)
+            more = f'<a class="more" href="{html.escape(proxied, quote=True)}">More</a>'
+        recomm = section.get("recomm") or ""
+        if not more and recomm and site_id and _RECOMM_ID_RE.fullmatch(recomm):
+            more_count = max(1, min(int(section.get("more") or 8), 24))
+            more = (
+                f'<button type="button" class="more" data-recomm="{html.escape(recomm, quote=True)}" '
+                f'data-site="{html.escape(site_id, quote=True)}" data-count="{more_count}" '
+                f'data-locale="{html.escape(page_locale(source_html, page_url), quote=True)}">Load more</button>'
+            )
+        section_blocks.append(
+            f'<section class="recs"><h2>{html.escape(section.get("title") or "")}</h2>'
+            f'<ol>{block_cards}</ol>{more}</section>'
+        )
+    sections_html = "".join(section_blocks)
+    pager = f'<footer class="pager"><nav>{nav_html}</nav></footer>' if nav else ""
+    return f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>
+body {{ margin: 0; background: #0c0e13; color: #e7edf6; font: 12px/1.35 "Segoe UI", sans-serif; }}
+header, footer.pager {{
+  display: flex; gap: 12px; align-items: center; justify-content: space-between;
+  padding: 10px 36px; font-weight: 650; font-size: 13px;
+}}
+header {{
+  position: sticky; top: 0; z-index: 3;
+  background: rgba(12, 14, 19, 0.92); border-bottom: 1px solid #2a3140;
+  backdrop-filter: blur(10px);
+}}
+footer.pager {{ justify-content: center; padding-bottom: 22px; }}
+nav {{ display: flex; gap: 8px; align-items: center; font-weight: 550; }}
+a.page, .here {{
+  border: 1px solid #2a3140; border-radius: 4px; padding: 4px 12px; text-decoration: none; color: inherit;
+}}
+a.page:hover {{ border-color: #6b93ff; color: #d6e2ff; }}
+.here {{ background: #243044; }}
+ol {{
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 28px 36px;
+  list-style: none;
+  margin: 0;
+  padding: 20px 36px;
+}}
+@media (min-width: 700px) {{
+  ol {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }}
+}}
+@media (min-width: 1100px) {{
+  ol {{ grid-template-columns: repeat(4, minmax(0, 1fr)); }}
+}}
+ol .card {{ position: relative; min-width: 0; }}
+a.view, .view {{
+  display: flex; flex-direction: column; gap: 6px; min-width: 0;
+  color: inherit; text-decoration: none;
+}}
+.thumb {{
+  position: relative; width: 100%; aspect-ratio: 16 / 9; overflow: hidden;
+  border-radius: 10px; background: #1a1f2b;
+}}
+.thumb img, .thumb video {{
+  width: 100%; height: 100%; object-fit: cover; background: #1a1f2b; display: block;
+  transition: transform 0.2s ease;
+}}
+.thumb video {{ position: absolute; inset: 0; z-index: 1; display: none; background: #000; }}
+ol .card:hover video {{ display: block; }}
+ol .card:hover .thumb img {{ transform: scale(1.04); }}
+.time {{
+  position: absolute; z-index: 2; right: 6px; bottom: 6px;
+  border-radius: 4px; padding: 1px 5px; background: rgba(0, 0, 0, 0.78); color: #fff;
+  font-size: 11px; font-weight: 700;
+}}
+.badge {{
+  position: absolute; z-index: 2; right: 6px; top: 6px;
+  border-radius: 999px; padding: 2px 7px; background: #d97706; color: #fff;
+  font-size: 11px; font-weight: 700;
+}}
+.badge.queued {{ background: #4c7dff; }}
+.badge.done {{ background: #0f7a3d; }}
+.badge.failed {{ background: #b42318; }}
+button.pick {{
+  position: absolute; z-index: 4; left: 8px; top: 8px;
+  width: 22px; height: 22px; padding: 0; border-radius: 6px; cursor: pointer;
+  border: 2px solid #fff; background: rgba(0, 0, 0, 0.45);
+}}
+ol .card.selected button.pick {{ border-color: #d97706; background: #d97706; }}
+ol .card.selected button.pick::after {{
+  content: ""; display: block; width: 5px; height: 9px; margin: 1px auto 0;
+  border: solid #fff; border-width: 0 2px 2px 0; transform: rotate(45deg);
+}}
+ol .card.selected .thumb {{ box-shadow: 0 0 0 2px #d97706; }}
+#download-selected {{
+  border: 0; border-radius: 4px; padding: 5px 12px; background: #d97706; color: #fff;
+  font: inherit; font-size: 12px; font-weight: 700; cursor: pointer;
+}}
+#download-selected:disabled {{ opacity: 0.6; cursor: default; }}
+#batch-note {{ color: #8b95a8; font-weight: 550; font-size: 12px; }}
+.recs {{ margin: 8px 0 18px; }}
+.recs h2 {{ margin: 16px 36px 0; font-size: 16px; }}
+.recs ol {{ padding-top: 8px; }}
+button.more, a.more {{
+  display: block; margin: 0 auto 8px; border: 0; background: transparent;
+  color: #8eb0ff; font: inherit; font-weight: 650; cursor: pointer;
+  text-align: center; text-decoration: none;
+}}
+button.more:disabled {{ opacity: 0.6; }}
+.title {{
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+}}
+.meta {{ display: block; margin-top: 2px; color: #8b95a8; font-weight: 400; font-size: 11px; }}
+ul.people {{
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 10px;
+  list-style: none;
+  margin: 0;
+  padding: 14px 10px 6px;
+  text-align: center;
+}}
+@media (min-width: 700px) {{
+  ul.people {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }}
+}}
+@media (min-width: 1100px) {{
+  ul.people {{ grid-template-columns: repeat(6, minmax(0, 1fr)); }}
+}}
+ul.people a {{
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  text-decoration: none;
+  color: inherit;
+}}
+.avatar {{
+  width: 72px;
+  height: 72px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: #5e81ac;
+  color: #fff;
+  display: grid;
+  place-items: center;
+}}
+.avatar img {{ width: 100%; height: 100%; object-fit: cover; object-position: top; display: block; }}
+.letter {{ font-size: 22px; font-weight: 650; line-height: 1; }}
+ul.people .name {{
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+}}
+ul.people .count {{ color: #8b95a8; font-size: 11px; }}
+</style></head>
+<body data-site="{html.escape(site_id, quote=True)}">
+<header><span>{html.escape(summary)}</span><nav>{nav_html}{batch}</nav></header>
+{people_html}
+{"<ol>" + cards_html + "</ol>" if cards_html else ""}
+{sections_html}
+{pager}
+<script>
+function bindCard(card) {{
+  if (card.dataset.bound) return;
+  card.dataset.bound = "1";
+  const video = card.querySelector("video");
+    card.addEventListener("mouseenter", () => {{
+    if (!card.dataset.preview) return;
+    if (!video.getAttribute("src")) video.src = card.dataset.preview;
+    const play = video.play();
+    if (play) play.catch(() => {{}});
+  }});
+  card.addEventListener("mouseleave", () => {{
+    video.pause();
+    try {{ video.currentTime = 0; }} catch (err) {{}}
+  }});
+  const pick = card.querySelector("button.pick");
+  if (!pick) return;
+  pick.addEventListener("click", (event) => {{
+    event.preventDefault();
+    event.stopPropagation();
+    const on = card.classList.toggle("selected");
+    pick.setAttribute("aria-pressed", on ? "true" : "false");
+    pick.setAttribute("aria-label", on ? "Selected" : "Select");
+    const count = document.querySelectorAll("li.card.selected").length;
+    const batch = document.getElementById("download-selected");
+    if (!batch) return;
+    batch.hidden = count === 0;
+    batch.textContent = count ? "Download selected (" + count + ")" : "Download selected";
+  }});
+}}
+document.querySelectorAll("li.card").forEach(bindCard);
+document.querySelectorAll("button.more").forEach((button) => {{
+  button.addEventListener("click", async () => {{
+    const list = button.previousElementSibling;
+    if (!list) return;
+    button.disabled = true;
+    try {{
+      const res = await fetch("/api/home-more", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/x-www-form-urlencoded" }},
+        body: new URLSearchParams({{
+          site: button.dataset.site,
+          recomm: button.dataset.recomm,
+          count: button.dataset.count || "8",
+          locale: button.dataset.locale || "cn"
+        }})
+      }});
+      const data = await res.json();
+      if (!data.ok || !data.html) {{
+        button.hidden = true;
+        return;
+      }}
+      const holder = document.createElement("div");
+      holder.innerHTML = "<ol>" + data.html + "</ol>";
+      holder.querySelectorAll("li.card").forEach((card) => {{
+        list.appendChild(card);
+        bindCard(card);
+      }});
+      if (data.recomm) button.dataset.recomm = data.recomm;
+      else button.hidden = true;
+      button.disabled = false;
+    }} catch (err) {{
+      button.disabled = false;
+    }}
+  }});
+}});
+const batch = document.getElementById("download-selected");
+if (batch) {{
+  batch.addEventListener("click", async () => {{
+    const note = document.getElementById("batch-note");
+    const slugs = Array.from(document.querySelectorAll("li.card.selected")).map((card) => card.dataset.slug);
+    if (!slugs.length) return;
+    batch.disabled = true;
+    note.textContent = "Queuing " + slugs.length + "…";
+    let folder = "";
+    try {{
+      const info = await fetch("/api/folders");
+      const data = await info.json();
+      folder = data.path || "";
+    }} catch (err) {{
+      folder = "";
+    }}
+    let started = 0;
+    let failed = 0;
+    for (const slug of slugs) {{
+      try {{
+        const res = await fetch("/api/download", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/x-www-form-urlencoded" }},
+          body: new URLSearchParams({{ site: batch.dataset.site, slug, folder }})
+        }});
+        const data = await res.json();
+        if (data.ok) started += 1;
+        else failed += 1;
+      }} catch (err) {{
+        failed += 1;
+      }}
+    }}
+    note.textContent = "Queued " + started + (folder ? " to " + folder : "") + (failed ? " · " + failed + " failed" : "");
+    batch.disabled = false;
+  }});
+}}
+const listSite = document.body.dataset.site;
+function paintDownloads(jobs) {{
+  const mine = {{}};
+  (jobs || []).forEach((job) => {{
+    if (job.site === listSite) mine[job.slug] = job;
+  }});
+  document.querySelectorAll("li.card").forEach((card) => {{
+    const badge = card.querySelector(".badge");
+    if (!badge) return;
+    const job = mine[card.dataset.slug];
+    if (!job) {{
+      badge.hidden = true;
+      badge.textContent = "";
+      return;
+    }}
+    badge.hidden = false;
+    badge.className = "badge " + job.status;
+    const retry = job.retries ? " " + job.retries + "/" + (job.retry_limit || 3) : "";
+    if (job.status === "running") {{
+      badge.textContent = job.phase === "combining" ? "Combining" : (job.total ? "Downloading " + job.percent + "%" : "Downloading");
+    }} else if (job.status === "queued") {{
+      badge.textContent = "Queued" + retry;
+    }} else if (job.status === "done") {{
+      badge.textContent = "Done";
+    }} else {{
+      badge.textContent = "Failed";
+    }}
+  }});
+}}
+async function refreshDownloads() {{
+  try {{
+    const res = await fetch("/api/downloads");
+    const data = await res.json();
+    if (data.ok) paintDownloads(data.jobs);
+  }} catch (err) {{}}
+  setTimeout(refreshDownloads, 2000);
+}}
+if (listSite) refreshDownloads();
+</script>
+</body></html>"""
+
+
+def extract_video_facts(text: str):
+    """Labelled details under the video: date, code, title, and linked names."""
+    mark = text.find("发行日期")
+    if mark < 0:
+        return []
+    start = text.rfind('<div class="space-y-2">', 0, mark)
+    if start < 0:
+        return []
+    depth = 0
+    index = start
+    end = start
+    while index < len(text):
+        next_open = text.find("<div", index)
+        next_close = text.find("</div>", index)
+        if next_close < 0:
+            break
+        if next_open != -1 and next_open < next_close:
+            depth += 1
+            index = next_open + 4
+        else:
+            depth -= 1
+            index = next_close + 6
+            if depth == 0:
+                end = index
+                break
+    facts = []
+    for part in re.split(r'<div class="text-secondary">', text[start:end])[1:]:
+        close = part.find("</div>")
+        body = part[:close] if close >= 0 else part
+        label_match = re.search(r"<span>(.*?)</span>", body, re.S)
+        if not label_match:
+            continue
+        label = html.unescape(re.sub(r"<[^>]+>", "", label_match.group(1))).strip().rstrip(":：")
+        rest = body[label_match.end():]
+        items = []
+        position = 0
+        for match in re.finditer(
+            r'<a\b([^>]*)>(.*?)</a>|<time\b[^>]*>(.*?)</time>|<span\b[^>]*>(.*?)</span>',
+            rest,
+            re.I | re.S,
+        ):
+            gap = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", rest[position:match.start()]))).strip()
+            if gap == ",":
+                gap = ", "
+            if gap:
+                items.append({"text": gap})
+            if match.group(1) is not None:
+                href_match = re.search(r'\bhref="([^"]*)"', match.group(1), re.I)
+                name = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", match.group(2)))).strip()
+                href = html.unescape(href_match.group(1)).strip() if href_match else ""
+                if name or href:
+                    items.append({"text": name, "href": href})
+            else:
+                value = re.sub(
+                    r"\s+",
+                    " ",
+                    html.unescape(re.sub(r"<[^>]+>", "", match.group(3) or match.group(4) or "")),
+                ).strip()
+                if value:
+                    items.append({"text": value})
+            position = match.end()
+        tail = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", rest[position:]))).strip()
+        if tail:
+            items.append({"text": tail})
+        if label and items:
+            facts.append({"label": label, "items": items})
+    return facts
+
+
+def format_clock(seconds) -> str:
+    try:
+        total = int(float(seconds))
+    except (TypeError, ValueError):
+        return ""
+    if total < 0:
+        return ""
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}"
+
+
+def page_locale(text: str, url: str) -> str:
+    match = re.search(r"locale:\s*'([A-Za-z]{2,12})'", text)
+    if match:
+        return match.group(1)
+    part = urlparse(url).path.strip("/").split("/", 1)[0]
+    if part in ("cn", "en", "ja", "zh"):
+        return part
+    return "cn"
+
+
+_APP_SCRIPT_RE = re.compile(
+    r'src="(https?://[^"]+/build/assets/app\.[A-Za-z0-9]+\.js)"',
+    re.I,
+)
+_RECOMBEE_CLIENT_RE = re.compile(
+    r'ApiClient\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*\{baseUri:\s*"([^"]+)"'
+)
+_RECOMBEE_CACHE = {}
+_RECOMBEE_LOCK = threading.Lock()
+_RECOMBEE_USER = str(uuid.uuid4())
+
+
+def recombee_client(page_html: str, site: str):
+    """Public recommendation client named in the page's own script."""
+    match = _APP_SCRIPT_RE.search(page_html or "")
+    if not match:
+        return None
+    script_url = match.group(1)
+    with _RECOMBEE_LOCK:
+        cached = _RECOMBEE_CACHE.get(script_url)
+    if cached:
+        return cached
+    import requests
+
+    try:
+        assert_public_url(script_url)
+        resp = requests.get(
+            script_url,
+            headers={
+                "User-Agent": UA,
+                "Accept": "*/*",
+                "Origin": site,
+                "Referer": site + "/",
+            },
+            timeout=(8, 20),
+        )
+    except (FetchError, requests.exceptions.RequestException):
+        return None
+    if resp.status_code != 200:
+        return None
+    found = _RECOMBEE_CLIENT_RE.search(resp.text)
+    if not found or not re.fullmatch(r"[A-Za-z0-9.-]+", found.group(3)):
+        return None
+    client = (found.group(1), found.group(2), found.group(3))
+    with _RECOMBEE_LOCK:
+        _RECOMBEE_CACHE[script_url] = client
+    return client
+
+
+_RECOMBEE_SITE = {}
+_RECOMM_ID_RE = re.compile(r"^[A-Za-z0-9-]{16,80}$")
+
+
+def _recombee_batch(client, requests_list, distinct=True):
+    database, token, host = client
+    payload = {"requests": requests_list}
+    if distinct:
+        payload["distinctRecomms"] = True
+    stamp = int(time.time())
+    signed = f"/{database}/batch/?frontend_timestamp={stamp}"
+    sign = hmac.new(token.encode(), signed.encode(), hashlib.sha1).hexdigest()
+    url = f"https://{host}{signed}&frontend_sign={sign}"
+    import requests
+
+    try:
+        assert_public_url(f"https://{host}/")
+        resp = requests.post(
+            url,
+            json=payload,
+            headers={
+                "User-Agent": UA,
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            },
+            timeout=(8, 12),
+        )
+        data = resp.json()
+    except (FetchError, requests.exceptions.RequestException, ValueError):
+        return None
+    if not isinstance(data, list):
+        return None
+    return data
+
+
+def _part_json(part):
+    if isinstance(part, dict) and isinstance(part.get("json"), dict):
+        return part["json"]
+    return {}
+
+
+def _title_key(locale: str) -> str:
+    return "title" if locale == "ja" else f"title_{locale}"
+
+
+def _card_meta(values, locale: str) -> str:
+    bits = []
+    clock = format_clock(values.get("duration"))
+    if clock:
+        bits.append(clock)
+    if locale == "cn" and values.get("has_chinese_subtitle"):
+        bits.append("中文字幕")
+    elif values.get("has_english_subtitle"):
+        bits.append("英文字幕")
+    elif values.get("is_uncensored_leak"):
+        bits.append("无码影片")
+    elif values.get("has_chinese_subtitle"):
+        bits.append("中文字幕")
+    return " · ".join(bits)
+
+
+def _items_from_recomms(recomms, title_key: str, seen, locale: str):
+    items = []
+    if not isinstance(recomms, list):
+        return items
+    for rec in recomms:
+        if not isinstance(rec, dict):
+            continue
+        item_id = str(rec.get("id") or "").strip()
+        if not SLUG_RE.fullmatch(item_id) or "-" not in item_id or item_id.lower() in seen:
+            continue
+        seen.add(item_id.lower())
+        values = rec.get("values") if isinstance(rec.get("values"), dict) else {}
+        name = re.sub(r"\s+", " ", str(values.get(title_key) or "")).strip()
+        code = item_id.upper()
+        items.append({
+            "slug": item_id,
+            "title": f"{code} {name}".strip() if name else code,
+            "img": f"https://d.surrit.com/{quote(item_id, safe='-_.')}/cover-t.jpg",
+            "meta": _card_meta(values, locale),
+        })
+    return items
+
+
+def fetch_recommendations(page_html: str, site: str, slug: str, locale: str):
+    """Side list (13) and bottom grid (16) for this video. Ads are not included."""
+    client = recombee_client(page_html, site)
+    if not client:
+        return [], []
+    title_key = _title_key(locale)
+    fields = [title_key, "duration"]
+
+    def one(scenario, count):
+        return {
+            "method": "POST",
+            "path": f"/recomms/items/{quote(slug, safe='')}/items/",
+            "params": {
+                "targetUserId": _RECOMBEE_USER,
+                "count": count,
+                "scenario": scenario,
+                "cascadeCreate": True,
+                "returnProperties": True,
+                "includedProperties": fields,
+            },
+        }
+
+    data = _recombee_batch(client, [
+        one("desktop-watch-next-side", 13),
+        one("desktop-watch-next-bottom", 16),
+    ])
+    if not data:
+        return [], []
+    lists = []
+    seen = {slug.lower()}
+    for part in data:
+        lists.append(_items_from_recomms(_part_json(part).get("recomms"), title_key, seen, locale))
+    while len(lists) < 2:
+        lists.append([])
+    return lists[0], lists[1]
+
+
+def _json_object_at(text: str, mark: int):
+    start = text.find("{", mark)
+    if start < 0:
+        return {}
+    depth = 0
+    for index in range(start, min(len(text), start + 200000)):
+        char = text[index]
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    data = json.loads(text[start:index + 1])
+                except json.JSONDecodeError:
+                    return {}
+                return data if isinstance(data, dict) else {}
+    return {}
+
+
+def _page_number_setting(text: str, name: str, default: int, limit: int) -> int:
+    match = re.search(rf"window\.{name}\s*=\s*(\d+)", text or "")
+    if not match:
+        return default
+    return max(1, min(int(match.group(1)), limit))
+
+
+def _genre_map(text: str) -> dict:
+    match = re.search(r"window\.genreMap\s*=\s*\{", text or "")
+    if not match:
+        return {}
+    data = _json_object_at(text, match.end() - 1)
+    return {str(key): str(value) for key, value in data.items() if isinstance(value, str)}
+
+
+def _home_heading(locale: str) -> str:
+    if locale == "cn":
+        return "推荐给你"
+    if locale == "ja":
+        return "おすすめ"
+    return "Recommended"
+
+
+def recombee_for_site(site_dict):
+    domain = (site_dict.get("domain") or "").rstrip("/")
+    if not domain:
+        return None
+    with _RECOMBEE_LOCK:
+        cached = _RECOMBEE_SITE.get(domain)
+    if cached:
+        return cached
+    home = site_dict.get("home") or "/"
+    if not home.startswith("/"):
+        home = "/" + home
+    try:
+        status, body, content_type, _final = fetch_upstream(domain + home, "text/html", domain)
+    except FetchError:
+        return None
+    if status >= 400 or not looks_like_html(content_type, body):
+        return None
+    client = recombee_client(decode_body(body, content_type), domain)
+    if client:
+        with _RECOMBEE_LOCK:
+            _RECOMBEE_SITE[domain] = client
+    return client
+
+
+def _user_items_request(user_id: str, count: int, scenario: str, fields, item_filter="", logic=None):
+    params = {
+        "count": count,
+        "scenario": scenario,
+        "cascadeCreate": True,
+        "returnProperties": True,
+        "includedProperties": fields,
+    }
+    if item_filter:
+        params["filter"] = item_filter
+    if logic:
+        params["logic"] = logic
+    return {
+        "method": "POST",
+        "path": f"/recomms/users/{quote(user_id, safe='')}/items/",
+        "params": params,
+    }
+
+
+def fetch_home_sections(page_html: str, site: str, locale: str):
+    """Recommendation rows under the home grid. Ad frames are left out."""
+    client = recombee_client(page_html, site)
+    if not client:
+        return []
+    with _RECOMBEE_LOCK:
+        _RECOMBEE_SITE[site.rstrip("/")] = client
+    rows = _page_number_setting(page_html, "recommendedRows", 4, 8)
+    count = _page_number_setting(page_html, "recommendedQuantity", 4, 24)
+    names = _genre_map(page_html)
+    title_key = _title_key(locale)
+    fields = [
+        title_key,
+        "duration",
+        "has_chinese_subtitle",
+        "has_english_subtitle",
+        "is_uncensored_leak",
+    ]
+    segments = _recombee_batch(client, [{
+        "method": "POST",
+        "path": f"/recomms/users/{quote(_RECOMBEE_USER, safe='')}/item-segments/",
+        "params": {
+            "count": max(rows - 1, 1),
+            "scenario": "desktop-home-segments",
+            "cascadeCreate": True,
+        },
+    }], distinct=False)
+    segment_ids = []
+    if segments:
+        for rec in _part_json(segments[0]).get("recomms") or []:
+            if isinstance(rec, dict) and rec.get("id"):
+                segment_ids.append(str(rec["id"]))
+    segment_ids = segment_ids[: max(rows - 1, 0)]
+    requests_list = [
+        _user_items_request(
+            _RECOMBEE_USER,
+            count,
+            "desktop-home-recommended",
+            fields,
+            logic={"name": "missav:personal", "settings": {"spotlightVideoIds": []}},
+        )
+    ]
+    for segment_id in segment_ids:
+        safe_id = segment_id.replace("\\", "\\\\").replace('"', '\\"')
+        requests_list.append(_user_items_request(
+            _RECOMBEE_USER,
+            count,
+            "desktop-home-segment-items",
+            fields,
+            item_filter=f'"{safe_id}" in \'genres\'',
+        ))
+    data = _recombee_batch(client, requests_list)
+    if not data:
+        return []
+    sections = []
+    seen = set()
+    for index, part in enumerate(data):
+        blob = _part_json(part)
+        items = _items_from_recomms(blob.get("recomms"), title_key, seen, locale)
+        if not items:
+            continue
+        if index == 0:
+            heading = _home_heading(locale)
+        else:
+            segment_id = segment_ids[index - 1] if index - 1 < len(segment_ids) else ""
+            heading = names.get(segment_id) or segment_id or _home_heading(locale)
+        sections.append({
+            "title": heading,
+            "items": items,
+            "recomm": str(blob.get("recommId") or ""),
+            "more": count * 2,
+        })
+    return sections
+
+
+def fetch_more_items(client, recomm_id: str, count: int, locale: str):
+    if not _RECOMM_ID_RE.fullmatch(recomm_id or ""):
+        return [], ""
+    data = _recombee_batch(client, [{
+        "method": "POST",
+        "path": f"/recomms/next/items/{quote(recomm_id, safe='')}",
+        "params": {"count": count},
+    }], distinct=False)
+    if not data:
+        return [], ""
+    blob = _part_json(data[0])
+    items = _items_from_recomms(blob.get("recomms"), _title_key(locale), set(), locale)
+    return items, str(blob.get("recommId") or "")
+
+
+def render_video_facts(facts, viewer_origin: str, token: str, site: str) -> str:
+    rows = []
+    for fact in facts:
+        bits = []
+        for item in fact["items"]:
+            text = html.escape(item.get("text") or "")
+            href = item.get("href") or ""
+            if href:
+                proxied = to_proxy(href, href, viewer_origin, token, site)
+                bits.append(f'<a href="{html.escape(proxied, quote=True)}">{text}</a>')
+            else:
+                bits.append(text)
+        rows.append(
+            f'<div class="fact"><span class="k">{html.escape(fact["label"])}</span>'
+            f'<span class="v">{"".join(bits)}</span></div>'
+        )
+    if not rows:
+        return ""
+    return f'<section class="facts">{"".join(rows)}</section>'
+
+
+def render_watch_items(items, viewer_origin: str, token: str, site: str) -> str:
+    rows = []
+    for item in items:
+        slug = item["slug"]
+        entry = site_for_domain(site)
+        if entry and entry.get("id") in ("jable", "supjav"):
+            watch = item.get("href") or watch_page_url(site, slug)
+        else:
+            watch = watch_page_url(site, slug)
+        href = to_proxy(watch, watch, viewer_origin, token, site)
+        preview_url = item.get("preview") or ""
+        if not preview_url and (not entry or entry.get("id") == "missav"):
+            preview_url = f"https://d.surrit.com/{quote(slug, safe='-_.')}/preview.mp4"
+        preview = to_proxy(preview_url, preview_url, viewer_origin, token, site) if preview_url else ""
+        image = ""
+        if item.get("img"):
+            src = to_proxy(item["img"], item["img"], viewer_origin, token, site)
+            image = f'<img alt="" src="{html.escape(src, quote=True)}">'
+        clock, flag = split_card_meta(item.get("meta") or "")
+        duration = f'<span class="time">{html.escape(clock)}</span>' if clock else ""
+        meta = f'<span class="meta">{html.escape(flag)}</span>' if flag else ""
+        rows.append(
+            "<li><a href=\"{href}\" data-preview=\"{preview}\">"
+            "<span class=\"thumb\">{image}<video muted loop playsinline preload=\"none\"></video>{duration}</span>"
+            "<span class=\"copy\"><span class=\"title\">{title}</span>{meta}</span></a></li>".format(
+                href=html.escape(href, quote=True),
+                preview=html.escape(preview, quote=True),
+                image=image,
+                duration=duration,
+                title=html.escape(item.get("title") or slug),
+                meta=meta,
+            )
+        )
+    return "".join(rows)
+
+
+def render_video_page(
+    slug: str,
+    title: str,
+    image: str,
+    ready: bool,
+    site_id: str,
+    viewer_origin: str,
+    token: str,
+    site: str,
+    facts=None,
+    side=None,
+    bottom=None,
+) -> str:
+    poster = ""
+    cover = ""
+    if image:
+        src = to_proxy(image, image, viewer_origin, token, site)
+        poster = f' poster="{html.escape(src, quote=True)}"'
+        cover = f'<img alt="" src="{html.escape(src, quote=True)}">'
+    if site_id in ("jable", "supjav"):
+        player = f'<div class="player">{cover}</div>'
+    else:
+        preview_url = f"https://d.surrit.com/{quote(slug, safe='-_.')}/preview.mp4"
+        preview = to_proxy(preview_url, preview_url, viewer_origin, token, site)
+        player = (
+            f'<div class="player"><video controls playsinline preload="none" '
+            f'src="{html.escape(preview, quote=True)}"{poster}></video></div>'
+        )
+    root = (site or "").rstrip("/")
+    home_path = "/"
+    for entry in SITES:
+        if (entry.get("domain") or "").rstrip("/") == root:
+            home_path = entry.get("home") or "/"
+            break
+    if not str(home_path).startswith("/"):
+        home_path = "/" + str(home_path)
+    home_url = root + home_path
+    home_href = html.escape(to_proxy(home_url, home_url, viewer_origin, token, site), quote=True)
+    heading = html.escape(title or slug)
+    if ready and site_id:
+        action = (
+            '<div class="actions">'
+            f'<button type="button" id="download" data-site="{html.escape(site_id, quote=True)}" '
+            f'data-slug="{html.escape(slug, quote=True)}">Download</button>'
+            '<button type="button" id="change-folder" class="ghost">Save to <span id="save-path"></span></button>'
+            '</div>'
+            '<div id="meter" hidden><i></i></div>'
+            '<p id="job"></p>'
+            '<section id="picker" hidden>'
+            '<p class="k">Choose a folder</p>'
+            '<div id="drives"></div>'
+            '<div id="crumb"></div>'
+            '<ul id="dirs"></ul>'
+            '<p id="picker-note"></p>'
+            '</section>'
+        )
+    elif ready:
+        action = '<p class="ready">Download ready</p><p id="job">This tab cannot start a download.</p>'
+    else:
+        action = '<p class="missing">No playlist link on this page</p><p id="job"></p>'
+    side_html = ""
+    if side:
+        side_html = (
+            '<aside><h2>Up next</h2><ol class="side">'
+            + render_watch_items(side, viewer_origin, token, site)
+            + "</ol></aside>"
+        )
+    bottom_html = ""
+    if bottom:
+        bottom_html = (
+            '<section class="related"><h2>Related</h2><ol class="bottom">'
+            + render_watch_items(bottom, viewer_origin, token, site)
+            + "</ol></section>"
+        )
+    hover = ""
+    if side or bottom:
+        hover = """
+<script>
+document.querySelectorAll("a[data-preview]").forEach((link) => {
+  const video = link.querySelector("video");
+  link.addEventListener("mouseenter", () => {
+    if (!link.dataset.preview) return;
+    if (!video.getAttribute("src")) video.src = link.dataset.preview;
+    const play = video.play();
+    if (play) play.catch(() => {});
+  });
+  link.addEventListener("mouseleave", () => {
+    video.pause();
+    try { video.currentTime = 0; } catch (err) {}
+  });
+});
+</script>"""
+    return f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>
+body {{ margin: 0; background: #0c0e13; color: #e7edf6; font: 14px/1.4 "Segoe UI", sans-serif; }}
+main {{ max-width: 1280px; margin: 0 auto; padding: 14px 16px 28px; }}
+.navline {{ display: flex; gap: 14px; align-items: center; margin: 0 0 10px; }}
+.navline a, button.text {{ color: #8eb0ff; text-decoration: none; font-weight: 650; font-size: 13px; }}
+button.text {{ border: 0; background: transparent; padding: 0; cursor: pointer; }}
+.stage {{ display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }}
+@media (min-width: 960px) {{
+  .stage {{ grid-template-columns: minmax(0, 1fr) 340px; align-items: start; }}
+}}
+.player {{ background: #000; border-radius: 12px; overflow: hidden; aspect-ratio: 16 / 9; }}
+.player video, .player img {{ width: 100%; height: 100%; object-fit: contain; background: #000; display: block; }}
+h1 {{ font-size: 18px; line-height: 1.35; margin: 12px 0 8px; }}
+h2 {{ font-size: 16px; margin: 0 0 10px; }}
+.ready {{ color: #8fcaa8; font-weight: 650; margin: 0 0 10px; }}
+.missing {{ color: #e6c07b; margin: 0; }}
+.actions {{ display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; margin: 8px 0; }}
+#download {{
+  border: 0; border-radius: 999px; height: 40px; padding: 0 18px; background: #4c7dff; color: #fff;
+  font: inherit; font-weight: 700; cursor: pointer;
+}}
+#download:disabled {{ opacity: 0.6; cursor: default; }}
+button.ghost {{
+  border: 0; background: transparent; color: #c5cedd; font: inherit; cursor: pointer;
+  text-align: left; padding: 0; max-width: 100%;
+}}
+#save-path {{ font-weight: 650; word-break: break-all; }}
+#meter {{ height: 4px; margin: 8px 0; border-radius: 999px; background: #2a3140; overflow: hidden; }}
+#meter[hidden] {{ display: none; }}
+#meter i {{ display: block; height: 100%; width: 0; background: #d97706; }}
+#job {{ min-height: 1.2em; margin: 6px 0 0; color: #8b95a8; font-size: 13px; }}
+#picker {{
+  margin: 10px 0 12px; padding: 12px; border: 1px solid #2a3140; border-radius: 12px; background: #141820;
+}}
+#picker[hidden] {{ display: none; }}
+#drives, #crumb {{ display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; }}
+button.drive, button.crumb, #dirs button {{
+  border: 1px solid #2a3140; border-radius: 8px; background: #0d1118; color: #e7edf6;
+  font: inherit; font-weight: 550; padding: 6px 10px; cursor: pointer;
+}}
+button.drive.here, button.crumb.here {{ border-color: #6b93ff; color: #d6e2ff; }}
+#dirs {{
+  list-style: none; margin: 0 0 8px; padding: 0; max-height: 240px; overflow: auto;
+  border: 1px solid #2a3140; border-radius: 10px; background: #0d1118;
+}}
+#dirs button {{
+  display: block; width: 100%; text-align: left; border: 0; border-radius: 0;
+  border-bottom: 1px solid #2a3140;
+}}
+#dirs button:hover {{ background: #1c2433; }}
+#picker-note {{ margin: 0; min-height: 1.2em; color: #e6c07b; font-size: 13px; }}
+.facts {{
+  display: grid; gap: 6px; margin: 12px 0 0; padding: 12px;
+  border: 1px solid #2a3140; border-radius: 12px; background: #141820; font-size: 13px;
+}}
+.fact {{ display: grid; grid-template-columns: 4.5em minmax(0, 1fr); gap: 8px; }}
+.k {{ color: #8b95a8; }}
+.v {{ min-width: 0; line-height: 1.45; }}
+.v a {{ color: #8eb0ff; text-decoration: none; }}
+.v a:hover {{ text-decoration: underline; }}
+.related {{ margin-top: 22px; }}
+ol {{ list-style: none; margin: 0; padding: 0; }}
+ol a {{ min-width: 0; text-decoration: none; color: inherit; }}
+.thumb {{ position: relative; width: 100%; aspect-ratio: 16 / 9; overflow: hidden; border-radius: 8px; background: #1a1f2b; }}
+.thumb img, .thumb video {{ width: 100%; height: 100%; object-fit: cover; background: #1a1f2b; display: block; }}
+.thumb video {{ position: absolute; inset: 0; display: none; background: #000; }}
+ol a:hover video {{ display: block; }}
+.time {{
+  position: absolute; z-index: 2; right: 4px; bottom: 4px;
+  border-radius: 4px; padding: 1px 4px; background: rgba(0, 0, 0, 0.78); color: #fff;
+  font-size: 11px; font-weight: 700;
+}}
+ol .title {{
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; font-size: 12px; font-weight: 600; line-height: 1.35;
+}}
+ol .meta {{ display: block; margin-top: 2px; color: #8b95a8; font-weight: 400; font-size: 11px; }}
+ol.side {{ display: grid; gap: 10px; }}
+ol.side a {{ display: grid; grid-template-columns: 160px minmax(0, 1fr); gap: 8px; align-items: center; }}
+ol.bottom {{
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 10px;
+}}
+ol.bottom a {{ display: flex; flex-direction: column; gap: 6px; }}
+@media (min-width: 700px) {{
+  ol.bottom {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }}
+}}
+@media (min-width: 1100px) {{
+  ol.bottom {{ grid-template-columns: repeat(4, minmax(0, 1fr)); }}
+}}
+</style></head>
+<body>
+<main>
+<div class="stage">
+<div class="primary">
+<p class="navline"><a href="{home_href}">Home</a><button type="button" id="back" class="text" data-home="{home_href}">Back</button></p>
+{player}
+<h1>{heading}</h1>
+{action}
+{render_video_facts(facts or [], viewer_origin, token, site)}
+</div>
+{side_html}
+</div>
+{bottom_html}
+</main>
+{hover}
+<script>
+const button = document.getElementById("download");
+const job = document.getElementById("job");
+let savePath = "";
+const pickerNote = document.getElementById("picker-note");
+const back = document.getElementById("back");
+if (back) {{
+  back.addEventListener("click", () => {{
+    if (history.length > 1) history.back();
+    else if (back.dataset.home) location.href = back.dataset.home;
+  }});
+}}
+const changeFolder = document.getElementById("change-folder");
+const picker = document.getElementById("picker");
+if (changeFolder && picker) {{
+  changeFolder.addEventListener("click", () => {{
+    picker.hidden = !picker.hidden;
+  }});
+}}
+const meter = document.getElementById("meter");
+const meterFill = meter ? meter.querySelector("i") : null;
+function setMeter(on, percent) {{
+  if (!meter || !meterFill) return;
+  meter.hidden = !on;
+  meterFill.style.width = Math.max(0, Math.min(100, percent || 0)) + "%";
+}}
+function addButton(parent, className, label, path, current) {{
+  const item = document.createElement("button");
+  item.type = "button";
+  item.className = className + (current ? " here" : "");
+  item.textContent = label;
+  item.addEventListener("click", () => loadFolders(path));
+  parent.appendChild(item);
+}}
+async function loadFolders(path) {{
+  if (pickerNote) pickerNote.textContent = "";
+  try {{
+    const query = path ? "?path=" + encodeURIComponent(path) : "";
+    const res = await fetch("/api/folders" + query);
+    const data = await res.json();
+    if (!data.ok) {{
+      if (pickerNote) pickerNote.textContent = data.detail || "Could not open that folder";
+      return;
+    }}
+    savePath = data.path || "";
+    const shown = document.getElementById("save-path");
+    if (shown) shown.textContent = savePath;
+    const drives = document.getElementById("drives");
+    const crumb = document.getElementById("crumb");
+    const dirs = document.getElementById("dirs");
+    if (drives) {{
+      drives.replaceChildren();
+      (data.drives || []).forEach((drive) => addButton(drives, "drive", drive, drive, savePath.toLowerCase().startsWith(String(drive).toLowerCase())));
+    }}
+    if (crumb) {{
+      crumb.replaceChildren();
+      (data.crumbs || []).forEach((bit) => addButton(crumb, "crumb", bit.name, bit.path, bit.path === savePath));
+    }}
+    if (dirs) {{
+      dirs.replaceChildren();
+      const rows = data.dirs || [];
+      if (!rows.length) {{
+        const empty = document.createElement("li");
+        empty.textContent = "No folders in this path";
+        dirs.appendChild(empty);
+      }}
+      rows.forEach((entry) => {{
+        const line = document.createElement("li");
+        addButton(line, "dir", entry.name, entry.path, false);
+        dirs.appendChild(line);
+      }});
+    }}
+  }} catch (err) {{
+    if (pickerNote) pickerNote.textContent = "Could not read folders";
+  }}
+}}
+if (button && job) {{
+  const site = button.dataset.site;
+  const slug = button.dataset.slug;
+  const query = "site=" + encodeURIComponent(site) + "&slug=" + encodeURIComponent(slug);
+  loadFolders("");
+  function show(data) {{
+    const retry = data.retries ? " · retry " + data.retries + " of " + (data.retry_limit || 3) : "";
+    if (data.status === "queued") {{
+      job.textContent = "Queued" + retry;
+      button.disabled = true;
+      setMeter(true, 8);
+      return true;
+    }}
+    if (data.status === "running") {{
+      if (data.phase === "combining") {{
+        job.textContent = "Combining…" + retry;
+        setMeter(true, 100);
+      }} else if (data.total) {{
+        job.textContent = "Downloading " + data.percent + "% · " + data.done + "/" + data.total + retry;
+        setMeter(true, data.percent || 0);
+      }} else {{
+        job.textContent = "Downloading…" + retry;
+        setMeter(true, 8);
+      }}
+      button.disabled = true;
+      return true;
+    }}
+    if (data.status === "done") {{
+      job.textContent = "Saved to " + (data.output || "downloads");
+      button.disabled = false;
+      button.textContent = "Download";
+      setMeter(false, 0);
+      return false;
+    }}
+    if (data.status === "failed" || data.ok === false) {{
+      job.textContent = data.detail || "Download failed";
+      button.disabled = false;
+      setMeter(false, 0);
+      return false;
+    }}
+    return false;
+  }}
+  async function refresh() {{
+    try {{
+      const res = await fetch("/api/download?" + query);
+      const data = await res.json();
+      if (show(data)) setTimeout(refresh, 2000);
+    }} catch (err) {{
+      job.textContent = "Could not read download status";
+      button.disabled = false;
+    }}
+  }}
+  button.addEventListener("click", async () => {{
+    button.disabled = true;
+    job.textContent = "Starting download…";
+    if (picker) picker.hidden = true;
+    try {{
+      const body = new URLSearchParams({{ site, slug, folder: savePath }});
+      const res = await fetch("/api/download", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/x-www-form-urlencoded" }},
+        body
+      }});
+      const data = await res.json();
+      if (show(data)) setTimeout(refresh, 2000);
+    }} catch (err) {{
+      job.textContent = "Could not start download";
+      button.disabled = false;
+    }}
+  }});
+  refresh();
+}}
+</script>
+</body></html>"""
+
+
+def media_type(content_type: str) -> str:
+    return content_type.split(";", 1)[0].strip().lower()
+
+
+def looks_like_html(content_type: str, body: bytes) -> bool:
+    mt = media_type(content_type)
+    if "html" in mt or "xhtml" in mt:
+        return True
+    sample = body[:256].lstrip().lower()
+    return sample.startswith((b"<!doctype html", b"<html", b"<head", b"<body"))
+
+
+def looks_like_css(content_type: str, url: str) -> bool:
+    if "text/css" in media_type(content_type):
+        return True
+    return urlparse(url).path.lower().endswith(".css")
+
+
+def classify(content_type: str, url: str, body: bytes) -> str:
+    if looks_like_html(content_type, body):
+        return "html"
+    mt = media_type(content_type)
+    path = urlparse(url).path.lower()
+    if mt.startswith("image/") or path.endswith(
+        (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".avif")
+    ):
+        return "image"
+    if mt.startswith("video/") or path.endswith((".mp4", ".webm", ".ogg")):
+        return "video"
+    if mt.startswith("audio/") or path.endswith((".mp3", ".m4a", ".wav", ".aac")):
+        return "audio"
+    return "text"
+
+
+def decode_body(body: bytes, content_type: str) -> str:
+    match = _CHARSET_RE.search(content_type or "")
+    encoding = match.group(1) if match else ""
+    if not encoding:
+        sniff = _CHARSET_RE.search(body[:4096].decode("ascii", errors="ignore"))
+        encoding = sniff.group(1) if sniff else "utf-8"
+    try:
+        return body.decode(encoding, errors="replace")
+    except LookupError:
+        return body.decode("utf-8", errors="replace")
+
+
+def safe_content_type(value: str, fallback: str) -> str:
+    cleaned = (value or "").replace("\r", "").replace("\n", "").strip()
+    if not cleaned or len(cleaned) > 200:
+        return fallback
+    return cleaned
+
+
+def read_limited(resp) -> bytes:
+    chunks = []
+    total = 0
+    try:
+        for chunk in resp.iter_content(64 * 1024):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > MAX_BYTES:
+                raise FetchError("This response is larger than 20 MB")
+            chunks.append(chunk)
+    finally:
+        resp.close()
+    return b"".join(chunks)
+
+
+def is_cloudflare_challenge(status: int, headers, body: bytes) -> bool:
+    if status != 403:
+        return False
+    if (headers.get("Cf-Mitigated") or "").lower() == "challenge":
+        return True
+    sample = body[:2000].lower()
+    return b"just a moment" in sample or b"challenge-platform" in sample
+
+
+def system_a_records(host: str):
+    host = (host or "").strip(".").lower()
+    if not host:
+        return []
+    found = []
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return []
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except (ValueError, TypeError, IndexError):
+            continue
+        if ip.version != 4 or blocked_ip(ip):
+            continue
+        text = str(ip)
+        if text not in found:
+            found.append(text)
+    return found
+
+
+def doh_a_records(host: str):
+    """A records from public DNS. Local DNS for this host is often wrong."""
+    host = (host or "").strip(".").lower()
+    if not host or len(host) > 253:
+        return []
+    now = time.time()
+    with _DOH_LOCK:
+        cached = _DOH_CACHE.get(host)
+        if cached and cached[0] > now:
+            return list(cached[1])
+    curl = shutil.which("curl") or shutil.which("curl.exe")
+    if not curl:
+        return []
+    found = []
+    for template in _DOH_ENDPOINTS:
+        command = [
+            curl,
+            "-s",
+            "--connect-timeout",
+            "6",
+            "--max-time",
+            "10",
+            "-H",
+            "Accept: application/dns-json",
+            template.format(host=quote(host, safe=".-")),
+        ]
+        try:
+            completed = subprocess.run(command, capture_output=True, timeout=12, check=False)
+            data = json.loads(completed.stdout.decode("utf-8", errors="replace") or "{}")
+        except (OSError, subprocess.TimeoutExpired, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        for answer in data.get("Answer") or []:
+            if not isinstance(answer, dict) or int(answer.get("type") or 0) != 1:
+                continue
+            raw = str(answer.get("data") or "").strip()
+            try:
+                ip = ipaddress.ip_address(raw)
+            except ValueError:
+                continue
+            if ip.version != 4 or blocked_ip(ip):
+                continue
+            text = str(ip)
+            if text not in found:
+                found.append(text)
+        if found:
+            break
+    with _DOH_LOCK:
+        _DOH_CACHE[host] = (now + _DOH_TTL, tuple(found))
+    return found
+
+
+def dns_pins(host: str):
+    """Public A records for curl --resolve. Local DNS is often wrong here."""
+    return doh_a_records(host)
+
+
+def fetch_with_curl(url: str, accept: str, site: str, document: bool = False, pins=None):
+    """Retry a document the HTTP library was challenged on, using the system curl."""
+    curl = shutil.which("curl") or shutil.which("curl.exe")
+    if not curl:
+        return None
+    assert_public_url(url)
+    header_path = tempfile.NamedTemporaryFile(delete=False)
+    body_path = tempfile.NamedTemporaryFile(delete=False)
+    header_path.close()
+    body_path.close()
+    host = urlparse(url).hostname or ""
+    command = [
+        curl,
+        "-sL",
+        "--ipv4",
+        "--max-redirs",
+        "10",
+        "--max-filesize",
+        str(MAX_BYTES),
+        "--connect-timeout",
+        "8",
+        "-A",
+        UA,
+        "-H",
+        f"Accept: {accept or '*/*'}",
+        "-H",
+        "Accept-Language: zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+    ]
+    for ip in pins or []:
+        try:
+            parsed = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if parsed.version != 4 or blocked_ip(parsed):
+            continue
+        command.extend(["--resolve", f"{host}:443:{ip}", "--resolve", f"{host}:80:{ip}"])
+    if document or "html" in (accept or "").lower():
+        command.extend([
+            "-H", "Sec-Fetch-Dest: document",
+            "-H", "Sec-Fetch-Mode: navigate",
+            "-H", "Sec-Fetch-Site: none",
+            "-H", "Upgrade-Insecure-Requests: 1",
+        ])
+    else:
+        command.extend(["-H", f"Referer: {site.rstrip('/')}/"])
+    command.extend([
+        "-D", header_path.name,
+        "-o", body_path.name,
+        "-w", "%{url_effective}\n%{http_code}",
+        url,
+    ])
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            timeout=40,
+            check=False,
+        )
+        raw = Path(body_path.name).read_bytes()
+        header_text = Path(header_path.name).read_text(encoding="utf-8", errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        for path in (header_path.name, body_path.name):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    if completed.returncode != 0 or len(raw) > MAX_BYTES:
+        return None
+    lines = [line.strip() for line in completed.stdout.decode("utf-8", errors="replace").splitlines() if line.strip()]
+    if len(lines) < 2 or not lines[-1].isdigit():
+        return None
+    final_url = lines[-2]
+    status = int(lines[-1])
+    try:
+        assert_public_url(final_url)
+    except FetchError:
+        return None
+    blocks = re.split(r"\r?\n\r?\n", header_text.strip())
+    content_type = "application/octet-stream"
+    for block in reversed(blocks):
+        if not block.upper().startswith("HTTP/"):
+            continue
+        match = re.search(r"(?im)^content-type:\s*(.+)$", block)
+        if match:
+            content_type = safe_content_type(match.group(1), content_type)
+        break
+    if is_cloudflare_challenge(status, {}, raw):
+        return None
+    return status, raw, content_type, final_url
+
+
+def fetch_upstream(url: str, accept: str, site: str):
+    import requests
+
+    session = requests.Session()
+    current = url
+    last_status = 0
+    # Keep the searched link's root for the whole request, including redirects.
+    headers = {
+        "User-Agent": UA,
+        "Accept": accept or "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Origin": site,
+        "Referer": site + "/",
+    }
+    first_host = urlparse(url).hostname or ""
+    pins = dns_pins(first_host)
+    if pins:
+        accept_l = (accept or "").lower()
+        document = "html" in accept_l or accept_l in ("", "*/*")
+        curled = fetch_with_curl(current, accept, site, document=document, pins=pins)
+        if curled:
+            status, body, content_type, final_url = curled
+            print(f"upstream {status} {urlparse(final_url).hostname} origin={site}")
+            return status, body, content_type, final_url
+    for _ in range(10):
+        assert_public_url(current)
+        parts = urlparse(current)
+        try:
+            resp = session.get(
+                current,
+                headers=headers,
+                allow_redirects=False,
+                timeout=(8, 25),
+                stream=True,
+            )
+        except requests.exceptions.SSLError:
+            raise FetchError("TLS certificate check failed")
+        except requests.exceptions.Timeout:
+            raise FetchError("The request timed out")
+        except requests.exceptions.ConnectionError:
+            raise FetchError("Could not connect to the host")
+        except requests.exceptions.RequestException:
+            raise FetchError("The request failed")
+        last_status = resp.status_code
+        if resp.status_code in REDIRECTS:
+            loc = resp.headers.get("Location")
+            resp.close()
+            if not loc:
+                raise FetchError("Redirect had no destination")
+            current = urljoin(current, loc)
+            continue
+        body = read_limited(resp)
+        content_type = safe_content_type(
+            resp.headers.get("Content-Type", ""),
+            "application/octet-stream",
+        )
+        if is_cloudflare_challenge(resp.status_code, resp.headers, body):
+            document = looks_like_html(content_type, body)
+            host_pins = dns_pins(parts.hostname or "")
+            for _ in range(2):
+                curled = fetch_with_curl(current, accept, site, document=document, pins=host_pins)
+                if curled:
+                    status, body, content_type, final_url = curled
+                    print(f"upstream {status} {urlparse(final_url).hostname} origin={site}")
+                    return status, body, content_type, final_url
+        print(f"upstream {resp.status_code} {parts.hostname} origin={site}")
+        return resp.status_code, body, content_type, current
+    raise FetchError(f"Too many redirects (last status {last_status})")
+
+
+def error_page(message: str) -> bytes:
+    page = f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>
+body {{ margin: 0; font: 15px/1.5 "Segoe UI", sans-serif; background: #f6f7f9; color: #1c2430; }}
+main {{ max-width: 640px; margin: 48px auto; padding: 0 20px; }}
+h1 {{ font-size: 20px; font-weight: 650; }}
+</style></head>
+<body><main><h1>Could not load this link</h1><p>{html.escape(message)}</p></main></body></html>"""
+    return page.encode("utf-8")
+
+
+def wrap_document(kind: str, final_url: str, body: bytes, origin: str, token: str, site: str) -> bytes:
+    proxied = (
+        f"{origin}/proxy?token={token}&origin={quote(site, safe='')}"
+        f"&url={quote(final_url, safe='')}"
+    )
+    safe_src = html.escape(proxied, quote=True)
+    if kind == "image":
+        inner = f'<img alt="" src="{safe_src}">'
+        extra = "body{margin:0;min-height:100vh;display:grid;place-items:center;background:#111}img{max-width:100%;height:auto}"
+    elif kind == "video":
+        inner = f'<video controls src="{safe_src}"></video>'
+        extra = "body{margin:0;min-height:100vh;display:grid;place-items:center;background:#111}video{max-width:100%;height:auto}"
+    elif kind == "audio":
+        inner = f'<audio controls src="{safe_src}"></audio>'
+        extra = "body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f6f7f9}"
+    else:
+        snippet = body[:TEXT_PREVIEW_BYTES]
+        text = snippet.decode("utf-8", errors="replace")
+        if len(body) > TEXT_PREVIEW_BYTES:
+            text += "\n\n… truncated …"
+        inner = f"<pre>{html.escape(text)}</pre>"
+        extra = "body{margin:0;background:#f6f7f9;color:#1c2430;font:13px/1.45 ui-monospace,Consolas,monospace}pre{margin:0;padding:20px;white-space:pre-wrap;word-break:break-word}"
+    page = f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>{extra}</style></head>
+<body>{inner}</body></html>"""
+    return page.encode("utf-8")
+
+
+def request_origin(handler) -> str:
+    host = handler.headers.get("Host", "")
+    hostname = host
+    port = ""
+    if host.startswith("[") and "]" in host:
+        hostname, _, rest = host[1:].partition("]")
+        port = rest[1:] if rest.startswith(":") else ""
+    else:
+        hostname, sep, port = host.partition(":")
+        if not sep:
+            port = ""
+    if hostname.lower() not in {"127.0.0.1", "localhost", "::1"}:
+        hostname = "127.0.0.1"
+        port = str(handler.server.server_address[1])
+    if port:
+        return f"http://{hostname}:{port}"
+    return f"http://{hostname}"
+
+
+def target_from_query(path: str) -> str:
+    parsed = urlparse(path)
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    raw = (qs.get("url") or [""])[0].strip()
+    if not raw:
+        raise FetchError("Enter a link first")
+    if len(raw) > 8000:
+        raise FetchError("That link is too long")
+    extra = []
+    for key, values in qs.items():
+        if key in ("url", "token", "origin"):
+            continue
+        for value in values:
+            extra.append((key, value))
+    if extra:
+        raw += ("&" if urlparse(raw).query else "?") + urlencode(extra)
+    return raw
+
+
+def download_fields(path: str, body: bytes, content_type: str):
+    qs = parse_qs(urlparse(path).query, keep_blank_values=True)
+    site_id = (qs.get("site") or [""])[0]
+    slug = (qs.get("slug") or [""])[0]
+    folder = (qs.get("folder") or [""])[0]
+    if body:
+        if "json" in (content_type or "").lower():
+            try:
+                data = json.loads(body.decode("utf-8"))
+            except json.JSONDecodeError:
+                data = {}
+            if isinstance(data, dict):
+                site_id = str(data.get("site") or site_id)
+                slug = str(data.get("slug") or slug)
+                folder = str(data.get("folder") or folder)
+        else:
+            form = parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True)
+            site_id = (form.get("site") or [site_id])[0]
+            slug = (form.get("slug") or [slug])[0]
+            folder = (form.get("folder") or [folder])[0]
+    return site_id.strip(), slug.strip(), folder.strip()
+
+
+def list_drives():
+    if hasattr(os, "listdrives"):
+        found = [drive for drive in os.listdrives() if os.path.exists(drive)]
+        if found:
+            return found
+    found = []
+    for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        root = f"{letter}:\\"
+        if os.path.exists(root):
+            found.append(root)
+    return found or ["/"]
+
+
+def path_crumbs(folder: Path):
+    chain = []
+    current = folder
+    while True:
+        chain.append(current)
+        if current.parent == current:
+            break
+        current = current.parent
+    chain.reverse()
+    crumbs = []
+    for entry in chain:
+        crumbs.append({
+            "name": entry.name or str(entry),
+            "path": str(entry),
+        })
+    return crumbs
+
+
+def remember_save_dir(folder: Path):
+    global SAVE_DIR
+    with SAVE_LOCK:
+        SAVE_DIR = folder
+
+
+def current_save_dir() -> Path:
+    with SAVE_LOCK:
+        folder = SAVE_DIR
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return folder
+
+
+def resolve_save_dir(folder: str) -> Path:
+    raw = (folder or "").strip()
+    target = Path(raw) if raw else current_save_dir()
+    try:
+        resolved = target.expanduser().resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        raise FetchError("Choose a folder that exists")
+    if not resolved.is_dir():
+        raise FetchError("Choose a folder that exists")
+    return resolved
+
+
+def list_folders(folder: str) -> dict:
+    """Drives plus the folders inside the requested path."""
+    resolved = resolve_save_dir(folder)
+    names = []
+    try:
+        children = list(resolved.iterdir())
+    except OSError:
+        children = []
+    for child in children:
+        try:
+            if child.name.startswith(".") or not child.is_dir():
+                continue
+        except OSError:
+            continue
+        names.append(child.name)
+    names.sort(key=str.lower)
+    parent = "" if resolved.parent == resolved else str(resolved.parent)
+    remember_save_dir(resolved)
+    return {
+        "ok": True,
+        "path": str(resolved),
+        "parent": parent,
+        "drives": list_drives(),
+        "crumbs": path_crumbs(resolved),
+        "dirs": [{"name": name, "path": str(resolved / name)} for name in names[:400]],
+    }
+
+
+_DONE_RE = re.compile(r"Done! Output: (.+)")
+
+
+def _blank_job(site_id: str, slug: str, folder: str) -> dict:
+    now = time.time()
+    return {
+        "site": site_id,
+        "slug": slug,
+        "folder": folder,
+        "output": str(Path(folder) / f"{slug}.mp4"),
+        "status": "queued",
+        "phase": "queued",
+        "detail": "",
+        "proc": None,
+        "log": "",
+        "log_file": None,
+        "retries": 0,
+        "done": 0,
+        "total": 0,
+        "last_line": "",
+        "added": now,
+        "started": 0,
+        "finished": 0,
+    }
+
+
+def _tail_text(path: Path, size: int = 12000) -> str:
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - size))
+            return handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _parse_log(path: str):
+    if not path:
+        return None
+    done = 0
+    total = 0
+    phase = ""
+    last = ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                last = line
+                if line.startswith("Found ") and line.endswith("segments"):
+                    number = line.split()[1] if len(line.split()) > 1 else ""
+                    if number.isdigit():
+                        total = int(number)
+                elif line.startswith("Downloading:"):
+                    done += 1
+                elif line.startswith("Combining"):
+                    phase = "combining"
+                elif line.startswith("Done!"):
+                    phase = "done"
+    except OSError:
+        return None
+    return done, total, phase, last
+
+
+def _apply_log(job: dict) -> None:
+    if job.get("status") not in ("running", "starting"):
+        return
+    parsed = _parse_log(job.get("log") or "")
+    if not parsed:
+        return
+    done, total, phase, last = parsed
+    job["done"] = done
+    job["total"] = total
+    job["last_line"] = last
+    if phase == "combining" or phase == "done":
+        job["phase"] = "combining"
+    elif job.get("status") == "running":
+        job["phase"] = "downloading"
+
+
+def _close_log(job: dict) -> None:
+    handle = job.get("log_file")
+    if not handle:
+        return
+    try:
+        handle.close()
+    except OSError:
+        pass
+    job["log_file"] = None
+
+
+def _percent(job: dict, status: str) -> int:
+    if status == "done" or job.get("phase") == "combining":
+        return 100
+    total = int(job.get("total") or 0)
+    done = int(job.get("done") or 0)
+    if status == "running" and total:
+        return min(99, int(done * 100 / total))
+    return 0
+
+
+def _public_job(job: dict) -> dict:
+    status = job.get("status") or "idle"
+    if status == "starting":
+        status = "running"
+    phase = job.get("phase") or status
+    if status == "running" and phase == "queued":
+        phase = "downloading"
+    return {
+        "ok": status != "failed",
+        "status": status,
+        "phase": phase,
+        "site": job.get("site") or "",
+        "slug": job.get("slug") or "",
+        "done": int(job.get("done") or 0),
+        "total": int(job.get("total") or 0),
+        "percent": _percent(job, status),
+        "retries": int(job.get("retries") or 0),
+        "retry_limit": MAX_RETRIES,
+        "output": job.get("output") or "",
+        "detail": job.get("detail") or "",
+        "added": job.get("added") or 0,
+        "finished": job.get("finished") or 0,
+    }
+
+
+def _failure_detail(job: dict, code: int) -> str:
+    last = (job.get("last_line") or "").strip()
+    if last.startswith(("Downloading:", "Found ", "Fetching", "Following", "Combining", "Done!")):
+        last = ""
+    return (last or f"Download failed ({code})")[:200]
+
+
+def _fail_or_retry_locked(job: dict, detail: str) -> None:
+    job["proc"] = None
+    _close_log(job)
+    detail = (detail or "Download failed")[:200]
+    key = f"{job['site']}:{job['slug']}"
+    if int(job.get("retries") or 0) < MAX_RETRIES:
+        job["retries"] = int(job.get("retries") or 0) + 1
+        job["status"] = "queued"
+        job["phase"] = "queued"
+        job["detail"] = detail
+        job["done"] = 0
+        job["total"] = 0
+        job["last_line"] = ""
+        if key in DOWNLOAD_ORDER:
+            DOWNLOAD_ORDER.remove(key)
+            DOWNLOAD_ORDER.append(key)
+        print(f"retry {job['retries']}/{MAX_RETRIES} {job['site']} {job['slug']}: {detail}")
+        return
+    job["status"] = "failed"
+    job["phase"] = "failed"
+    job["detail"] = detail
+    job["finished"] = time.time()
+    print(f"failed {job['site']} {job['slug']}: {detail}")
+
+
+def _reap_locked() -> None:
+    for job in list(DOWNLOAD_JOBS.values()):
+        proc = job.get("proc")
+        if job.get("status") != "running" or proc is None:
+            continue
+        _apply_log(job)
+        code = proc.poll()
+        if code is None:
+            continue
+        _close_log(job)
+        job["proc"] = None
+        if code == 0:
+            job["status"] = "done"
+            job["phase"] = "done"
+            job["detail"] = ""
+            job["finished"] = time.time()
+            print(f"done {job['site']} {job['slug']}")
+        else:
+            _fail_or_retry_locked(job, _failure_detail(job, code))
+
+
+def _claim_locked():
+    active = sum(1 for job in DOWNLOAD_JOBS.values() if job.get("status") in ("running", "starting"))
+    claimed = []
+    for key in list(DOWNLOAD_ORDER):
+        if active >= MAX_DOWNLOADS:
+            break
+        job = DOWNLOAD_JOBS.get(key)
+        if not job or job.get("status") != "queued":
+            continue
+        job["status"] = "starting"
+        job["phase"] = "downloading"
+        job["started"] = time.time()
+        job["done"] = 0
+        job["total"] = 0
+        claimed.append(job)
+        active += 1
+    return claimed
+
+
+def _launch(job: dict) -> str:
+    site = site_by_id(job["site"])
+    if site is None or not site.get("domain"):
+        return "Unknown tab"
+    if not HLS_SCRIPT.is_file():
+        return "download_hls.py is missing"
+    slug = job["slug"]
+    page_url = watch_page_url(site["domain"], slug)
+    try:
+        status, body, content_type, _final_url = fetch_upstream(page_url, "text/html", site["domain"])
+    except FetchError as exc:
+        return str(exc)
+    playlist = ""
+    if looks_like_html(content_type, body):
+        playlist = find_m3u8(decode_body(body, content_type))
+    if not playlist:
+        if status < 400:
+            return "No playlist link on this page"
+        return f"Video page returned {status}"
+    output = Path(job["folder"]) / f"{slug}.mp4"
+    try:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        parts = DOWNLOAD_DIR / site["id"]
+        parts.mkdir(parents=True, exist_ok=True)
+        workdir = parts / f"{slug}-parts"
+        workdir.mkdir(parents=True, exist_ok=True)
+        log_path = parts / f"{slug}.log"
+        log_file = open(log_path, "w", encoding="utf-8")
+    except OSError as exc:
+        return f"Could not prepare the download folder: {exc}"
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    try:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-u",
+                str(HLS_SCRIPT),
+                playlist,
+                "--origin",
+                site["domain"],
+                "--output",
+                str(output),
+                "--workdir",
+                str(workdir),
+            ],
+            cwd=str(HLS_SCRIPT.parent),
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            env=env,
+        )
+    except OSError as exc:
+        log_file.close()
+        return str(exc)
+    job["proc"] = proc
+    job["log"] = str(log_path)
+    job["log_file"] = log_file
+    job["output"] = str(output)
+    print(f"download {site['id']} {slug} -> {output}")
+    return ""
+
+
+def pump_downloads() -> None:
+    with DOWNLOAD_LOCK:
+        _reap_locked()
+        claimed = _claim_locked()
+    for job in claimed:
+        try:
+            error = _launch(job)
+        except Exception as exc:
+            error = str(exc) or "Download failed"
+        with DOWNLOAD_LOCK:
+            if error:
+                proc = job.get("proc")
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                job["proc"] = None
+                _fail_or_retry_locked(job, error)
+            elif job.get("status") == "starting":
+                job["status"] = "running"
+                job["phase"] = "downloading"
+
+
+def download_worker() -> None:
+    while True:
+        try:
+            pump_downloads()
+        except Exception as exc:
+            print(f"download queue error: {exc}")
+        time.sleep(0.5)
+
+
+def load_download_history() -> None:
+    """Show saves that already finished before this viewer started."""
+    if not DOWNLOAD_DIR.is_dir():
+        return
+    found = []
+    for site_dir in DOWNLOAD_DIR.iterdir():
+        if not site_dir.is_dir():
+            continue
+        for log in site_dir.glob("*.log"):
+            slug = log.stem
+            if "-" not in slug or not SLUG_RE.fullmatch(slug):
+                continue
+            match = None
+            for match in _DONE_RE.finditer(_tail_text(log)):
+                pass
+            if not match:
+                continue
+            output = match.group(1).strip()
+            try:
+                finished = log.stat().st_mtime
+            except OSError:
+                finished = time.time()
+            found.append((finished, site_dir.name, slug, output, str(log)))
+    found.sort()
+    with DOWNLOAD_LOCK:
+        for finished, site_id, slug, output, log_path in found:
+            key = f"{site_id}:{slug}"
+            if key in DOWNLOAD_JOBS:
+                continue
+            folder = str(Path(output).parent) if output else str(DOWNLOAD_DIR)
+            job = _blank_job(site_id, slug, folder)
+            job["status"] = "done"
+            job["phase"] = "done"
+            job["output"] = output
+            job["log"] = log_path
+            job["added"] = finished
+            job["started"] = finished
+            job["finished"] = finished
+            DOWNLOAD_JOBS[key] = job
+            DOWNLOAD_ORDER.append(key)
+
+
+def enqueue_download(site: dict, slug: str, folder: str = ""):
+    try:
+        chosen = resolve_save_dir(folder)
+    except FetchError as exc:
+        return {"ok": False, "status": "failed", "detail": str(exc), "site": site["id"], "slug": slug}
+    remember_save_dir(chosen)
+    key = f"{site['id']}:{slug}"
+    with DOWNLOAD_LOCK:
+        current = DOWNLOAD_JOBS.get(key)
+        if current and current.get("status") in ("queued", "starting", "running"):
+            _apply_log(current)
+            return _public_job(current)
+        job = _blank_job(site["id"], slug, str(chosen))
+        DOWNLOAD_JOBS[key] = job
+        if key in DOWNLOAD_ORDER:
+            DOWNLOAD_ORDER.remove(key)
+        DOWNLOAD_ORDER.append(key)
+        payload = _public_job(job)
+    print(f"queue {site['id']} {slug}")
+    return payload
+
+
+def job_snapshot(site_id: str, slug: str):
+    key = f"{site_id}:{slug}"
+    with DOWNLOAD_LOCK:
+        job = DOWNLOAD_JOBS.get(key)
+        if not job:
+            return {"ok": True, "status": "idle"}
+        _apply_log(job)
+        return _public_job(job)
+
+
+def downloads_payload() -> dict:
+    with DOWNLOAD_LOCK:
+        jobs = []
+        for key in list(DOWNLOAD_ORDER):
+            job = DOWNLOAD_JOBS.get(key)
+            if not job:
+                continue
+            _apply_log(job)
+            jobs.append(_public_job(job))
+    running = sum(1 for item in jobs if item["status"] == "running")
+    queued = sum(1 for item in jobs if item["status"] == "queued")
+    return {
+        "ok": True,
+        "limit": MAX_DOWNLOADS,
+        "running": running,
+        "queued": queued,
+        "jobs": jobs,
+    }
+
+
+def render_downloads_page() -> str:
+    return """<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>
+body { margin: 0; background: #f4f6f8; color: #1c2430; font: 13px/1.4 "Segoe UI", sans-serif; }
+header {
+  position: sticky; top: 0; z-index: 2; background: #fff; border-bottom: 1px solid #e3e6ec;
+  padding: 12px 14px; font-weight: 650;
+}
+main { max-width: 860px; margin: 0 auto; padding: 8px 14px 24px; }
+h2 { margin: 16px 0 8px; font-size: 13px; }
+ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+li { background: #fff; border: 1px solid #e3e6ec; border-radius: 10px; padding: 10px 12px; }
+li.empty { color: #6b7280; background: transparent; border-style: dashed; }
+.top { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+strong { font-size: 13px; }
+.top span { color: #3c4658; font-size: 12px; font-weight: 650; white-space: nowrap; }
+.bar { height: 8px; margin-top: 8px; border-radius: 999px; background: #e8ebf0; overflow: hidden; }
+.bar span { display: block; height: 100%; background: #d97706; width: 0; }
+p { margin: 6px 0 0; color: #5c677a; font-size: 12px; word-break: break-all; }
+</style></head>
+<body>
+<header id="summary">Downloads</header>
+<main>
+<p>Up to """ + str(MAX_DOWNLOADS) + """ at once. A failed download retries """ + str(MAX_RETRIES) + """ times.</p>
+<section><h2>Downloading</h2><ul id="running"></ul></section>
+<section><h2>Queued</h2><ul id="queued"></ul></section>
+<section><h2>Completed</h2><ul id="done"></ul></section>
+<section><h2>Failed</h2><ul id="failed"></ul></section>
+</main>
+<script>
+const RETRIES = """ + str(MAX_RETRIES) + """;
+function label(job) {
+  const retry = job.retries ? " · retry " + job.retries + " of " + (job.retry_limit || RETRIES) : "";
+  if (job.status === "running") {
+    if (job.phase === "combining") return "Combining" + retry;
+    if (job.total) return job.percent + "% · " + job.done + " / " + job.total + retry;
+    return "Starting" + retry;
+  }
+  if (job.status === "queued") return "Waiting" + retry;
+  if (job.status === "done") return "Saved";
+  return "Failed";
+}
+function renderJob(job) {
+  const item = document.createElement("li");
+  const top = document.createElement("div");
+  top.className = "top";
+  const name = document.createElement("strong");
+  name.textContent = job.slug;
+  const state = document.createElement("span");
+  state.textContent = label(job);
+  top.append(name, state);
+  item.appendChild(top);
+  if (job.status === "running" || job.status === "done") {
+    const bar = document.createElement("div");
+    bar.className = "bar";
+    const fill = document.createElement("span");
+    fill.style.width = (job.percent || 0) + "%";
+    bar.appendChild(fill);
+    item.appendChild(bar);
+  }
+  const note = job.status === "done" ? (job.output || "") : (job.detail || "");
+  if (note) {
+    const line = document.createElement("p");
+    line.textContent = note;
+    item.appendChild(line);
+  }
+  return item;
+}
+function fillList(id, jobs, empty) {
+  const list = document.getElementById(id);
+  list.replaceChildren();
+  if (!jobs.length) {
+    const item = document.createElement("li");
+    item.className = "empty";
+    item.textContent = empty;
+    list.appendChild(item);
+    return;
+  }
+  jobs.forEach((job) => list.appendChild(renderJob(job)));
+}
+async function refresh() {
+  try {
+    const res = await fetch("/api/downloads");
+    const data = await res.json();
+    const jobs = data.jobs || [];
+    document.getElementById("summary").textContent =
+      "Downloading " + (data.running || 0) + " of " + (data.limit || 3) + " · Queued " + (data.queued || 0);
+    fillList("running", jobs.filter((job) => job.status === "running"), "Nothing downloading");
+    fillList("queued", jobs.filter((job) => job.status === "queued"), "Nothing queued");
+    const done = jobs.filter((job) => job.status === "done").sort((a, b) => (b.finished || 0) - (a.finished || 0));
+    fillList("done", done, "Nothing completed");
+    fillList("failed", jobs.filter((job) => job.status === "failed"), "Nothing failed");
+  } catch (err) {
+    document.getElementById("summary").textContent = "Could not read downloads";
+  }
+  setTimeout(refresh, 1000);
+}
+refresh();
+</script>
+</body></html>"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        msg = _TOKEN_LOG_RE.sub("token=***", fmt % args)
+        sys.stderr.write("%s - %s\n" % (self.log_date_time_string(), msg))
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path in ("/", "/index.html"):
+            self.serve_index()
+            return
+        if parsed.path in ("/favicon.ico", "/favicon.svg"):
+            self.serve_favicon()
+            return
+        if parsed.path == "/api/open":
+            self.serve_open()
+            return
+        if parsed.path == "/api/download":
+            self.serve_download(start=False)
+            return
+        if parsed.path == "/api/downloads":
+            self.send_json(200, downloads_payload())
+            return
+        if parsed.path == "/downloads":
+            self.serve_downloads_page()
+            return
+        if parsed.path == "/api/folders":
+            self.serve_folders()
+            return
+        if parsed.path == "/proxy":
+            self.serve_proxy()
+            return
+        self.send_bytes(404, error_page("Not found"), "text/html; charset=utf-8", [])
+
+    def do_POST(self):
+        if urlparse(self.path).path == "/api/download":
+            self.serve_download(start=True)
+            return
+        if urlparse(self.path).path == "/api/home-more":
+            self.serve_home_more()
+            return
+        self.send_bytes(404, error_page("Not found"), "text/html; charset=utf-8", [])
+
+    def do_OPTIONS(self):
+        if urlparse(self.path).path not in ("/api/download", "/api/downloads", "/api/folders", "/api/home-more"):
+            self.send_bytes(404, b"", "text/plain", [])
+            return
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    def serve_download(self, start: bool):
+        length = int(self.headers.get("Content-Length") or "0")
+        if length > 10000:
+            self.send_json(400, {"ok": False, "status": "failed", "detail": "Request is too large"})
+            return
+        body = self.rfile.read(length) if length else b""
+        site_id, slug, folder = download_fields(self.path, body, self.headers.get("Content-Type", ""))
+        site = site_by_id(site_id)
+        if site is None or not site.get("enabled") or not site.get("domain"):
+            self.send_json(404, {"ok": False, "status": "failed", "detail": "Unknown tab"})
+            return
+        if not SLUG_RE.fullmatch(slug):
+            self.send_json(400, {"ok": False, "status": "failed", "detail": "Unknown video"})
+            return
+        if start:
+            payload = enqueue_download(site, slug, folder)
+        else:
+            payload = job_snapshot(site_id, slug)
+        self.send_json(200 if payload.get("ok") else 409, payload)
+
+    def serve_downloads_page(self):
+        self.send_bytes(
+            200,
+            render_downloads_page().encode("utf-8"),
+            "text/html; charset=utf-8",
+            [
+                (
+                    "Content-Security-Policy",
+                    "sandbox allow-scripts allow-forms allow-popups allow-downloads",
+                )
+            ],
+        )
+
+    def serve_home_more(self):
+        length = int(self.headers.get("Content-Length") or "0")
+        if length > 10000:
+            self.send_json(400, {"ok": False, "detail": "Request is too large"})
+            return
+        body = self.rfile.read(length) if length else b""
+        form = parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True)
+        site_id = (form.get("site") or [""])[0].strip()
+        recomm = (form.get("recomm") or [""])[0].strip()
+        locale = (form.get("locale") or ["cn"])[0].strip() or "cn"
+        raw_count = (form.get("count") or ["8"])[0]
+        count = int(raw_count) if str(raw_count).isdigit() else 8
+        count = max(1, min(count, 24))
+        site = site_by_id(site_id)
+        if site is None or not site.get("enabled") or not site.get("domain"):
+            self.send_json(404, {"ok": False, "detail": "Unknown tab"})
+            return
+        if not _RECOMM_ID_RE.fullmatch(recomm):
+            self.send_json(400, {"ok": False, "detail": "Unknown list"})
+            return
+        if not re.fullmatch(r"[A-Za-z]{2,12}", locale):
+            locale = "cn"
+        client = recombee_for_site(site)
+        if not client:
+            self.send_json(200, {"ok": False, "html": "", "recomm": ""})
+            return
+        items, next_id = fetch_more_items(client, recomm, count, locale)
+        cards = render_result_cards(items, request_origin(self), TOKEN, site["domain"])
+        self.send_json(200, {"ok": bool(cards), "html": cards, "recomm": next_id if cards else ""})
+
+    def serve_folders(self):
+        folder = (parse_qs(urlparse(self.path).query).get("path") or [""])[0]
+        if len(folder) > 1000:
+            self.send_json(400, {"ok": False, "detail": "That path is too long"})
+            return
+        try:
+            payload = list_folders(folder)
+        except FetchError as exc:
+            self.send_json(400, {"ok": False, "detail": str(exc)})
+            return
+        self.send_json(200, payload)
+
+    def send_json(self, status: int, payload: dict):
+        data = json.dumps(payload).encode("utf-8")
+        self.send_bytes(
+            status,
+            data,
+            "application/json; charset=utf-8",
+            [("Access-Control-Allow-Origin", "*")],
+        )
+
+    def serve_favicon(self):
+        if not FAVICON_PATH.is_file():
+            self.send_bytes(204, b"", "image/svg+xml", [])
+            return
+        self.send_bytes(
+            200,
+            FAVICON_PATH.read_bytes(),
+            "image/svg+xml",
+            [("Cache-Control", "public, max-age=86400")],
+        )
+
+    def serve_index(self):
+        if not INDEX_PATH.is_file():
+            body = error_page("Missing static/index.html")
+            self.send_bytes(500, body, "text/html; charset=utf-8", [])
+            return
+        payload = json.dumps(public_sites(), ensure_ascii=False).replace("<", "\\u003c")
+        page = INDEX_PATH.read_text(encoding="utf-8").replace("__SITES_JSON__", payload)
+        self.send_bytes(
+            200,
+            page.encode("utf-8"),
+            "text/html; charset=utf-8",
+            [("X-Frame-Options", "DENY")],
+        )
+
+    def serve_open(self):
+        """Open a configured tab's home page, or its search URL."""
+        parsed = urlparse(self.path)
+        qs = parse_qs(parsed.query, keep_blank_values=True)
+        site = site_by_id((qs.get("site") or [""])[0])
+        if site is None:
+            self.send_bytes(
+                404,
+                error_page("Unknown tab"),
+                "text/html; charset=utf-8",
+                [("X-Upstream-Status", "0"), ("X-Body-Kind", "html")],
+            )
+            return
+        if not site["enabled"] or not site["domain"]:
+            self.send_bytes(
+                200,
+                error_page(f"{site['name']} is not set up yet."),
+                "text/html; charset=utf-8",
+                [("X-Upstream-Status", "0"), ("X-Body-Kind", "html")],
+            )
+            return
+        query = (qs.get("q") or [""])[0].strip()
+        if len(query) > 200:
+            query = query[:200]
+        raw_page = (qs.get("page") or ["1"])[0]
+        page = int(raw_page) if raw_page.isdigit() else 1
+        page = min(max(page, 1), MAX_LIST_PAGES)
+        try:
+            target = site_page_url(site, query, page)
+            self.deliver_upstream(target, site["domain"], is_document=True)
+        except FetchError as exc:
+            self.send_bytes(
+                502,
+                error_page(str(exc)),
+                "text/html; charset=utf-8",
+                [("X-Upstream-Status", "0"), ("X-Body-Kind", "html")],
+            )
+
+    def serve_proxy(self):
+        parsed = urlparse(self.path)
+        qs = parse_qs(parsed.query, keep_blank_values=True)
+        if not token_ok((qs.get("token") or [""])[0]):
+            self.send_bytes(
+                403,
+                error_page("This viewer rejected the request"),
+                "text/html; charset=utf-8",
+                [("X-Upstream-Status", "0"), ("X-Body-Kind", "html")],
+            )
+            return
+        is_document = self.headers.get("X-Viewer") == "document"
+        try:
+            target = target_from_query(self.path)
+            site = clean_site_origin((qs.get("origin") or [""])[0], target)
+        except FetchError as exc:
+            self.send_bytes(
+                502,
+                error_page(str(exc)),
+                "text/html; charset=utf-8",
+                [("X-Upstream-Status", "0"), ("X-Body-Kind", "html")],
+            )
+            return
+        self.deliver_upstream(target, site, is_document)
+
+    def deliver_upstream(self, target: str, site: str, is_document: bool):
+        """GET target with Origin and Referer set to the site root, then render it."""
+        origin = request_origin(self)
+        try:
+            status, body, content_type, final_url = fetch_upstream(
+                target,
+                self.headers.get("Accept", "*/*"),
+                site,
+            )
+        except FetchError as exc:
+            self.send_bytes(
+                502,
+                error_page(str(exc)),
+                "text/html; charset=utf-8",
+                [("X-Upstream-Status", "0"), ("X-Body-Kind", "html")],
+            )
+            return
+
+        kind = classify(content_type, final_url, body)
+        headers = [
+            ("X-Upstream-Status", str(status)),
+            ("X-Body-Kind", kind),
+            ("Referrer-Policy", "no-referrer"),
+        ]
+        if len(final_url) < 1500:
+            headers.append(("X-Upstream-Url", quote(final_url, safe="")))
+
+        # Document responses stay HTTP 200 so the page can render upstream
+        # error HTML. The real status is in X-Upstream-Status.
+        client_status = 200 if is_document else status
+
+        if looks_like_html(content_type, body):
+            text = decode_body(body, content_type)
+            slug = video_slug(final_url)
+            playlist = find_m3u8(text) if slug else ""
+            matched = site_for_domain(site)
+            if slug and not playlist and matched and matched.get("id") == "supjav":
+                playlist = supjav_playlist(text, site)
+            if slug and (playlist or (matched and matched.get("id") == "supjav")):
+                if matched and matched.get("id") == "jable":
+                    side, bottom = [], jable_related(text, site, slug)
+                    facts = extract_jable_facts(text, site)
+                elif matched and matched.get("id") == "supjav":
+                    side, bottom = [], supjav_related(text, site, slug)
+                    facts = extract_supjav_facts(text, site)
+                else:
+                    side, bottom = fetch_recommendations(
+                        text, site, slug, page_locale(text, final_url)
+                    )
+                    facts = extract_video_facts(text)
+                page = render_video_page(
+                    slug,
+                    page_title(text, slug),
+                    page_image(text),
+                    bool(playlist),
+                    site_id_for_domain(site),
+                    origin,
+                    TOKEN,
+                    site,
+                    facts,
+                    side,
+                    bottom,
+                )
+                headers = [(key, value) for key, value in headers if key != "X-Body-Kind"]
+                headers.append(("X-Body-Kind", "video"))
+                headers.append(
+                    (
+                        "Content-Security-Policy",
+                        "sandbox allow-scripts allow-forms allow-popups allow-downloads",
+                    )
+                )
+                self.send_bytes(
+                    client_status,
+                    page.encode("utf-8"),
+                    "text/html; charset=utf-8",
+                    headers,
+                )
+                return
+            on_search = "/search" in urlparse(final_url).path.lower()
+            people = []
+            items = []
+            sections = []
+            home = (matched or {}).get("home") or ""
+            path = urlparse(final_url).path.rstrip("/")
+            is_home = (
+                bool(home)
+                and path == home.rstrip("/")
+                and list_page_number(final_url, site) == 1
+                and "/search" not in path.lower()
+            )
+            if matched and matched.get("id") == "jable":
+                if is_home:
+                    sections = extract_jable_home(text, site)
+                    if not sections and is_result_list(final_url, text, site):
+                        items = cards_for_page(text, site)
+                elif is_result_list(final_url, text, site):
+                    items = cards_for_page(text, site)
+            elif matched and matched.get("id") == "supjav":
+                if is_result_list(final_url, text, site) or is_home:
+                    items = cards_for_page(text, site)
+            else:
+                people = extract_actresses(text) if on_search else []
+                items = extract_cards(text) if is_result_list(final_url, text, site) else []
+                if is_home:
+                    sections = fetch_home_sections(text, site, page_locale(text, final_url))
+            if items or people or sections:
+                page = render_ordered_list(
+                    items, final_url, text, origin, TOKEN, site, people, sections
+                )
+                headers = [(key, value) for key, value in headers if key != "X-Body-Kind"]
+                headers.append(("X-Body-Kind", "list"))
+                headers.append(
+                    (
+                        "Content-Security-Policy",
+                        "sandbox allow-scripts allow-forms allow-popups allow-downloads",
+                    )
+                )
+                self.send_bytes(
+                    client_status,
+                    page.encode("utf-8"),
+                    "text/html; charset=utf-8",
+                    headers,
+                )
+                return
+            text = prepare_html(text, final_url, origin, TOKEN, site)
+            headers.append(
+                (
+                    "Content-Security-Policy",
+                    "sandbox allow-scripts allow-forms allow-popups allow-downloads",
+                )
+            )
+            self.send_bytes(
+                client_status,
+                text.encode("utf-8"),
+                "text/html; charset=utf-8",
+                headers,
+            )
+            return
+        if is_document:
+            wrapped = wrap_document(kind, final_url, body, origin, TOKEN, site)
+            headers.append(
+                (
+                    "Content-Security-Policy",
+                    "sandbox allow-scripts allow-forms allow-popups allow-downloads",
+                )
+            )
+            self.send_bytes(client_status, wrapped, "text/html; charset=utf-8", headers)
+            return
+        if looks_like_css(content_type, final_url):
+            text = rewrite_css(decode_body(body, content_type), final_url, origin, TOKEN, site)
+            self.send_bytes(client_status, text.encode("utf-8"), "text/css; charset=utf-8", headers)
+            return
+        self.send_bytes(client_status, body, content_type, headers)
+
+    def send_bytes(self, status: int, data: bytes, content_type: str, extra):
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for key, value in extra:
+                self.send_header(key, value)
+            self.end_headers()
+            if data:
+                self.wfile.write(data)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
+
+
+def main():
+    try:
+        import requests  # noqa: F401
+    except ImportError:
+        print("Please install requests: pip install requests")
+        sys.exit(1)
+
+    parser = argparse.ArgumentParser(description="Fetch a link and render the HTML")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+
+    if not INDEX_PATH.is_file():
+        print(f"Missing {INDEX_PATH}")
+        sys.exit(1)
+
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+
+    try:
+        httpd = Server((args.host, args.port), Handler)
+    except OSError as exc:
+        print(f"Could not listen on {args.host}:{args.port}: {exc}")
+        sys.exit(1)
+
+    home = next((site for site in SITES if site["enabled"]), None)
+    if home:
+        print(f"Home {home['domain']}{home['home']}")
+    load_download_history()
+    threading.Thread(target=download_worker, name="downloads", daemon=True).start()
+    print(f"Page viewer at http://{args.host}:{args.port}")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped")
+    finally:
+        with DOWNLOAD_LOCK:
+            for job in DOWNLOAD_JOBS.values():
+                proc = job.get("proc")
+                if proc is not None and proc.poll() is None:
+                    proc.terminate()
+        httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()
