@@ -39,6 +39,7 @@ INDEX_PATH = Path(__file__).with_name("static") / "index.html"
 FAVICON_PATH = Path(__file__).with_name("static") / "favicon.svg"
 ENV_PATH = Path(__file__).with_name(".env")
 DOWNLOAD_DIR = Path(__file__).with_name("downloads")
+X_SESSION_PATH = Path(__file__).with_name("x_session.json")
 HLS_SCRIPT = Path(__file__).with_name("download_hls.py")
 SAVE_DIR = DOWNLOAD_DIR
 SAVE_LOCK = threading.Lock()
@@ -3551,6 +3552,155 @@ refresh();
 </body></html>"""
 
 
+
+X_BEARER = (
+    "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs"
+    "%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
+)
+X_SEARCH_ID = "gkjsKepM6gl_HmFWoWKfgg"
+X_PAGE_SIZE = 15
+
+
+def load_x_session() -> dict:
+    if not X_SESSION_PATH.is_file():
+        return {}
+    try:
+        data = json.loads(X_SESSION_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_x_session(data: dict) -> None:
+    X_SESSION_PATH.write_text(json.dumps(data), encoding="utf-8")
+
+
+def x_logged_in() -> bool:
+    data = load_x_session()
+    return bool(data.get("auth_token") and data.get("ct0"))
+
+
+def _x_headers(session: dict) -> dict:
+    return {
+        "authorization": f"Bearer {X_BEARER}",
+        "x-csrf-token": session.get("ct0") or "",
+        "cookie": f"auth_token={session.get('auth_token')}; ct0={session.get('ct0')}",
+        "user-agent": UA,
+        "accept": "*/*",
+        "referer": "https://x.com/",
+    }
+
+
+def _walk_videos(node, found):
+    if isinstance(node, dict):
+        media = node.get("video_info") or node.get("media_info")
+        if isinstance(media, dict) and media.get("variants"):
+            variants = [v for v in media["variants"] if isinstance(v, dict) and v.get("url")]
+            mp4s = [v for v in variants if "mp4" in (v.get("content_type") or "")]
+            best = max(mp4s, key=lambda v: int(v.get("bitrate") or 0), default=None)
+            if best:
+                found.append(best["url"])
+        for value in node.values():
+            _walk_videos(value, found)
+    elif isinstance(node, list):
+        for item in node:
+            _walk_videos(item, found)
+
+
+def _tweet_cards(payload: dict) -> list:
+    items = []
+    instructions = (
+        (((payload.get("data") or {}).get("search_by_raw_query") or {}).get("search_timeline") or {}).get("timeline") or {}
+    ).get("instructions") or []
+    entries = []
+    for inst in instructions:
+        entries.extend(inst.get("entries") or [])
+    cursor = ""
+    for entry in entries:
+        content = entry.get("content") or {}
+        if content.get("cursorType") == "Bottom" or content.get("entryType") == "TimelineTimelineCursor":
+            cursor = content.get("value") or cursor
+            continue
+        result = (((content.get("itemContent") or {}).get("tweet_results") or {}).get("result") or {})
+        if result.get("__typename") == "TweetWithVisibilityResults":
+            result = result.get("tweet") or {}
+        legacy = result.get("legacy") or {}
+        urls = []
+        _walk_videos(result, urls)
+        if not urls:
+            continue
+        user = (((result.get("core") or {}).get("user_results") or {}).get("result") or {}).get("legacy") or {}
+        screen = user.get("screen_name") or ""
+        text = legacy.get("full_text") or legacy.get("text") or ""
+        media = ((legacy.get("extended_entities") or {}).get("media") or [{}])[0]
+        thumb = media.get("media_url_https") or media.get("media_url") or ""
+        tweet_id = legacy.get("id_str") or result.get("rest_id") or ""
+        items.append({
+            "id": tweet_id,
+            "text": text[:180],
+            "user": screen,
+            "thumb": thumb,
+            "url": urls[0],
+            "href": f"https://x.com/{screen}/status/{tweet_id}" if screen and tweet_id else "",
+        })
+        if len(items) >= X_PAGE_SIZE:
+            break
+    return items, cursor
+
+
+def fetch_x_videos(query: str, cursor: str) -> dict:
+    session = load_x_session()
+    if not session.get("auth_token") or not session.get("ct0"):
+        return {"ok": False, "error": "Not logged in"}
+    variables = {
+        "rawQuery": query or "filter:videos",
+        "count": X_PAGE_SIZE,
+        "querySource": "typed_query",
+        "product": "Latest",
+    }
+    if cursor:
+        variables["cursor"] = cursor
+    params = {
+        "variables": json.dumps(variables, separators=(",", ":")),
+        "features": json.dumps({
+            "responsive_web_graphql_timeline_navigation_enabled": True,
+        }, separators=(",", ":")),
+    }
+    url = f"https://x.com/i/api/graphql/{X_SEARCH_ID}/SearchTimeline?" + urlencode(params)
+    try:
+        import requests
+        resp = requests.get(url, headers=_x_headers(session), timeout=20)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    if resp.status_code != 200:
+        return {"ok": False, "error": f"X returned {resp.status_code}"}
+    try:
+        payload = resp.json()
+    except ValueError:
+        return {"ok": False, "error": "X returned non-JSON"}
+    items, next_cursor = _tweet_cards(payload)
+    return {"ok": True, "videos": items, "cursor": next_cursor}
+
+
+def download_x_video(url: str, slug: str) -> dict:
+    folder = DOWNLOAD_DIR / "x"
+    folder.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", slug or "video")[:80] or "video"
+    dest = folder / f"{safe}.mp4"
+    try:
+        import requests
+        resp = requests.get(url, headers={"user-agent": UA, "referer": "https://x.com/"}, timeout=60, stream=True)
+        if resp.status_code != 200:
+            return {"ok": False, "detail": f"Download failed ({resp.status_code})"}
+        with dest.open("wb") as handle:
+            for chunk in resp.iter_content(1024 * 256):
+                if chunk:
+                    handle.write(chunk)
+    except Exception as exc:
+        return {"ok": False, "detail": str(exc)}
+    return {"ok": True, "output": str(dest)}
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -3584,16 +3734,66 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/proxy":
             self.serve_proxy()
             return
+        if parsed.path == "/api/x/status":
+            self.send_json(200, {"ok": True, "logged_in": x_logged_in()})
+            return
+        if parsed.path == "/api/x/videos":
+            qs = parse_qs(parsed.query)
+            query = (qs.get("q") or ["filter:videos"])[0]
+            cursor = (qs.get("cursor") or [""])[0]
+            self.send_json(200, fetch_x_videos(query, cursor))
+            return
         self.send_bytes(404, error_page("Not found"), "text/html; charset=utf-8", [])
 
     def do_POST(self):
-        if urlparse(self.path).path == "/api/download":
+        path = urlparse(self.path).path
+        if path == "/api/download":
             self.serve_download(start=True)
             return
-        if urlparse(self.path).path == "/api/home-more":
+        if path == "/api/home-more":
             self.serve_home_more()
             return
+        if path == "/api/x/login":
+            self.serve_x_login()
+            return
+        if path == "/api/x/logout":
+            save_x_session({})
+            self.send_json(200, {"ok": True, "logged_in": False})
+            return
+        if path == "/api/x/download":
+            self.serve_x_download()
+            return
         self.send_bytes(404, error_page("Not found"), "text/html; charset=utf-8", [])
+
+    def serve_x_login(self):
+        length = int(self.headers.get("Content-Length") or "0")
+        if length > 20000:
+            self.send_json(400, {"ok": False, "detail": "Request is too large"})
+            return
+        body = self.rfile.read(length) if length else b""
+        form = parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True)
+        auth = (form.get("auth_token") or [""])[0].strip()
+        ct0 = (form.get("ct0") or [""])[0].strip()
+        if not auth or not ct0:
+            self.send_json(400, {"ok": False, "detail": "Need auth_token and ct0"})
+            return
+        save_x_session({"auth_token": auth, "ct0": ct0})
+        self.send_json(200, {"ok": True, "logged_in": True})
+
+    def serve_x_download(self):
+        length = int(self.headers.get("Content-Length") or "0")
+        if length > 20000:
+            self.send_json(400, {"ok": False, "detail": "Request is too large"})
+            return
+        body = self.rfile.read(length) if length else b""
+        form = parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True)
+        url = (form.get("url") or [""])[0].strip()
+        slug = (form.get("slug") or ["video"])[0].strip()
+        if not url.startswith("https://"):
+            self.send_json(400, {"ok": False, "detail": "Bad video URL"})
+            return
+        self.send_json(200, download_x_video(url, slug))
+
 
     def do_OPTIONS(self):
         if urlparse(self.path).path not in ("/api/download", "/api/downloads", "/api/folders", "/api/home-more"):
