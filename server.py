@@ -105,6 +105,10 @@ def build_sites():
     porn91 = root_domain(os.environ.get("PORN91_DOMAIN", "https://91porn.com"))
     po85 = root_domain(os.environ.get("PO85_DOMAIN", "https://www.85po.com"))
     xchina = root_domain(os.environ.get("XCHINA_DOMAIN", "https://xchina.tube"))
+    sexkbj = root_domain(os.environ.get("SEXKBJ_DOMAIN", "https://sexkbj.com"))
+    sexbjcam = root_domain(os.environ.get("SEXBJCAM_DOMAIN", "https://sexbjcam.com"))
+    koreanbj = root_domain(os.environ.get("KOREANBJ_DOMAIN", "https://ww1.koreanbj.club"))
+    koreanpornmovie = root_domain(os.environ.get("KOREANPORNMOVIE_DOMAIN", "https://koreanpornmovie.com"))
     return [
         {
             "id": "missav",
@@ -169,6 +173,49 @@ def build_sites():
             "search": "/search?q={query}",
             "watch": "/video/{slug}",
             "enabled": bool(xchina),
+        },
+        {
+            "id": "sexkbj",
+            "name": "SexKBJ",
+            "group": "KOREAN",
+            "domain": sexkbj,
+            "home": "/category/korean-bj/",
+            "search": "/?s={query}",
+            "watch": "/{slug}/",
+            "page_style": "wordpress",
+            "enabled": bool(sexkbj),
+        },
+        {
+            "id": "sexbjcam",
+            "name": "SexBJCam",
+            "group": "KOREAN",
+            "domain": sexbjcam,
+            "home": "/",
+            "search": "/?s={query}",
+            "watch": "/{slug}/",
+            "page_style": "wordpress",
+            "enabled": bool(sexbjcam),
+        },
+        {
+            "id": "koreanbj",
+            "name": "KoreanBJ.club",
+            "group": "KOREAN",
+            "domain": koreanbj,
+            "home": "/",
+            "search": "/?s={query}",
+            "watch": "/video/{slug}",
+            "enabled": bool(koreanbj),
+        },
+        {
+            "id": "koreanpornmovie",
+            "name": "KoreanPornMovie",
+            "group": "KOREAN",
+            "domain": koreanpornmovie,
+            "home": "/",
+            "search": "/?s={query}",
+            "watch": "/{slug}/",
+            "page_style": "wordpress",
+            "enabled": bool(koreanpornmovie),
         },
     ]
 
