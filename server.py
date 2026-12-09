@@ -137,7 +137,7 @@ def build_sites():
         },
         {
             "id": "91porn",
-            "name": "91PORN",
+            "name": "九色",
             "domain": porn91,
             "home": "/",
             "search": "/search_result.php?search_id={query}&search_type=search_videos",
@@ -706,6 +706,52 @@ def extract_cards(text: str):
     return items[:PAGE_SIZE]
 
 
+
+def extract_91porn_cards(text: str, site: str, limit: int) -> list:
+    """Cards on 91porn. Each is a well with a view_video.php link."""
+    root = (site or "").rstrip("/")
+    items = []
+    seen = set()
+    parts = re.split(r'<div class="well well-sm videos-text-align\b', text or "", flags=re.I)[1:]
+    for part in parts:
+        window = part[:8000]
+        href_match = re.search(r'href="([^"]*?view_video\.php\?[^"]*viewkey=[^"&]+)', window, re.I)
+        if not href_match:
+            continue
+        href = _abs_site_url(html.unescape(href_match.group(1)), root)
+        parsed = urlparse(href)
+        key_match = re.search(r"[?&]viewkey=([^&]+)", parsed.query, re.I)
+        if not key_match:
+            continue
+        slug = unquote(key_match.group(1)).strip()
+        if not slug or slug.lower() in seen:
+            continue
+        image_match = re.search(
+            r'(?:data-src|src)="(https?://[^"]+\.(?:jpg|jpeg|png|webp)(?:\?[^"]*)?)"',
+            window,
+            re.I,
+        )
+        title_match = re.search(
+            r'<span class="video-title[^"]*">(.*?)</span>',
+            window,
+            re.I | re.S,
+        )
+        duration_match = re.search(r'<span class="duration">(.*?)</span>', window, re.I | re.S)
+        title = _plain_text(title_match.group(1)) if title_match else slug
+        meta = _plain_text(duration_match.group(1)) if duration_match else ""
+        seen.add(slug.lower())
+        items.append({
+            "href": href.split("#", 1)[0],
+            "img": image_match.group(1) if image_match else "",
+            "title": title or slug,
+            "slug": slug,
+            "meta": meta,
+        })
+        if len(items) >= limit:
+            break
+    return items
+
+
 def _plain_text(fragment: str) -> str:
     return html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", fragment or ""))).strip()
 
@@ -802,6 +848,8 @@ def cards_for_page(text: str, site: str) -> list:
         return extract_jable_cards(text, site, site_page_size(entry))
     if entry and entry.get("id") == "supjav":
         return extract_supjav_cards(text, site, site_page_size(entry))
+    if entry and entry.get("id") == "91porn":
+        return extract_91porn_cards(text, site, site_page_size(entry))
     return extract_cards(text)
 
 
@@ -1030,8 +1078,13 @@ _M3U8_RE = re.compile(r"https?://[^\\'\"\s>]+\.m3u8[^\\'\"\s>]*", re.I)
 
 
 def video_slug(url: str) -> str:
-    """Slug from /cn/{title}, /videos/{slug}/, or /{id}.html."""
-    path = unquote(urlparse(url).path)
+    """Slug from /cn/{title}, /videos/{slug}/, /{id}.html, or view_video.php?viewkey=."""
+    parsed = urlparse(url)
+    key_match = re.search(r"[?&]viewkey=([^&]+)", parsed.query or "", re.I)
+    if key_match and "view_video.php" in (parsed.path or "").lower():
+        slug = unquote(key_match.group(1)).strip()
+        return slug if slug else ""
+    path = unquote(parsed.path)
     html_match = _SUPJAV_VIDEO_PATH_RE.search(path)
     if html_match:
         slug = html_match.group(1).strip()
@@ -3742,7 +3795,7 @@ class Handler(BaseHTTPRequestHandler):
                         items = cards_for_page(text, site)
                 elif is_result_list(final_url, text, site):
                     items = cards_for_page(text, site)
-            elif matched and matched.get("id") == "supjav":
+            elif matched and matched.get("id") in ("supjav", "91porn"):
                 if is_result_list(final_url, text, site) or is_home:
                     items = cards_for_page(text, site)
             else:
