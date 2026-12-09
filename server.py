@@ -4,11 +4,11 @@ Local viewer for the configured sites.
 
     python server.py
 
-Set MISSAV_DOMAIN, JABLE_DOMAIN, or SUPJAV_DOMAIN (or put them in a .env file
+Set MISSAV_DOMAIN, JABLE_DOMAIN, SUPJAV_DOMAIN, PORN91_DOMAIN, PO85_DOMAIN, or XCHINA_DOMAIN (or put them in a .env file
 next to this script). Missav home is {MISSAV_DOMAIN}/dm247/cn and search is
 {MISSAV_DOMAIN}/cn/search/{query}. Jable home is {JABLE_DOMAIN}/ and search is
 {JABLE_DOMAIN}/search/?q={query}. Supjav home is {SUPJAV_DOMAIN}/ and search
-is {SUPJAV_DOMAIN}/?s={query}. Every upstream GET sends that site's root as
+is {SUPJAV_DOMAIN}/?s={query}. 91Porn home is {PORN91_DOMAIN}/ and search is {PORN91_DOMAIN}/search_result.php?search_id={query}&search_type=search_videos. Every upstream GET sends that site's root as
 Origin and Referer.
 
 Requires: pip install requests
@@ -39,6 +39,7 @@ INDEX_PATH = Path(__file__).with_name("static") / "index.html"
 FAVICON_PATH = Path(__file__).with_name("static") / "favicon.svg"
 ENV_PATH = Path(__file__).with_name(".env")
 DOWNLOAD_DIR = Path(__file__).with_name("downloads")
+X_SESSION_PATH = Path(__file__).with_name("x_session.json")
 HLS_SCRIPT = Path(__file__).with_name("download_hls.py")
 SAVE_DIR = DOWNLOAD_DIR
 SAVE_LOCK = threading.Lock()
@@ -98,14 +99,24 @@ read_env_file()
 
 
 def build_sites():
-    """One entry per top-bar tab. Later tabs only need these fields filled in."""
+    """One entry per sub-tab. Main tabs are groups; hover opens the dropdown."""
     missav = root_domain(os.environ.get("MISSAV_DOMAIN", "https://missav.live"))
     jable = root_domain(os.environ.get("JABLE_DOMAIN", "https://jable.tv"))
     supjav = root_domain(os.environ.get("SUPJAV_DOMAIN", "https://supjav.com/zh"))
+    porn91 = root_domain(os.environ.get("PORN91_DOMAIN", "https://91porn.com"))
+    po85 = root_domain(os.environ.get("PO85_DOMAIN", "https://www.85po.com"))
+    xchina = root_domain(os.environ.get("XCHINA_DOMAIN", "https://xchina.tube"))
+    sexkbj = root_domain(os.environ.get("SEXKBJ_DOMAIN", "https://sexkbj.com"))
+    sexbjcam = root_domain(os.environ.get("SEXBJCAM_DOMAIN", "https://sexbjcam.com"))
+    koreanbj = root_domain(os.environ.get("KOREANBJ_DOMAIN", "https://ww1.koreanbj.club"))
+    koreanpornmovie = root_domain(os.environ.get("KOREANPORNMOVIE_DOMAIN", "https://koreanpornmovie.com"))
+    hanimetv = root_domain(os.environ.get("HANIMETV_DOMAIN", "https://hanime.tv"))
+    hanime1 = root_domain(os.environ.get("HANIME1_DOMAIN", "https://hanime1.me"))
     return [
         {
             "id": "missav",
             "name": "MISSAV",
+            "group": "JAPAN",
             "domain": missav,
             "home": "/dm247/cn",
             "search": "/cn/search/{query}",
@@ -115,6 +126,7 @@ def build_sites():
         {
             "id": "jable",
             "name": "JABLE",
+            "group": "JAPAN",
             "domain": jable,
             "home": "/",
             "search": "/search/?q={query}",
@@ -126,6 +138,7 @@ def build_sites():
         {
             "id": "supjav",
             "name": "SUPJAV",
+            "group": "JAPAN",
             "domain": supjav,
             "home": "/",
             "search": "/?s={query}",
@@ -135,12 +148,97 @@ def build_sites():
             "enabled": bool(supjav),
         },
         {
-            "id": "example-4",
-            "name": "Example 4",
-            "domain": "",
+            "id": "91porn",
+            "name": "91PORN",
+            "group": "CHINESE",
+            "domain": porn91,
             "home": "/",
-            "search": "/search/{query}",
-            "enabled": False,
+            "search": "/search_result.php?search_id={query}&search_type=search_videos",
+            "watch": "/view_video.php?viewkey={slug}",
+            "enabled": bool(porn91),
+        },
+        {
+            "id": "85po",
+            "name": "85PO",
+            "group": "CHINESE",
+            "domain": po85,
+            "home": "/",
+            "search": "/search/{query}/",
+            "watch": "/v/{slug}/",
+            "enabled": bool(po85),
+        },
+        {
+            "id": "xchina",
+            "name": "XCHINA/CNPORN",
+            "group": "CHINESE",
+            "domain": xchina,
+            "home": "/",
+            "search": "/search?q={query}",
+            "watch": "/video/{slug}",
+            "enabled": bool(xchina),
+        },
+        {
+            "id": "sexkbj",
+            "name": "SexKBJ",
+            "group": "KOREAN",
+            "domain": sexkbj,
+            "home": "/category/korean-bj/",
+            "search": "/?s={query}",
+            "watch": "/{slug}/",
+            "page_style": "wordpress",
+            "enabled": bool(sexkbj),
+        },
+        {
+            "id": "sexbjcam",
+            "name": "SexBJCam",
+            "group": "KOREAN",
+            "domain": sexbjcam,
+            "home": "/",
+            "search": "/?s={query}",
+            "watch": "/{slug}/",
+            "page_style": "wordpress",
+            "enabled": bool(sexbjcam),
+        },
+        {
+            "id": "koreanbj",
+            "name": "KoreanBJ.club",
+            "group": "KOREAN",
+            "domain": koreanbj,
+            "home": "/",
+            "search": "/?s={query}",
+            "watch": "/video/{slug}",
+            "enabled": bool(koreanbj),
+        },
+        {
+            "id": "koreanpornmovie",
+            "name": "KoreanPornMovie",
+            "group": "KOREAN",
+            "domain": koreanpornmovie,
+            "home": "/",
+            "search": "/?s={query}",
+            "watch": "/{slug}/",
+            "page_style": "wordpress",
+            "enabled": bool(koreanpornmovie),
+        },
+        {
+            "id": "hanimetv",
+            "name": "Hanime.tv",
+            "group": "HENTAI",
+            "domain": hanimetv,
+            "home": "/",
+            "search": "/search?q={query}",
+            "watch": "/videos/hentai/{slug}",
+            "enabled": bool(hanimetv),
+        },
+        {
+            "id": "hanime1",
+            "name": "Hanime1.me",
+            "group": "HENTAI",
+            "domain": hanime1,
+            "home": "/",
+            "search": "/search?query={query}",
+            "watch": "/watch?v={slug}",
+            "enabled": bool(hanime1),
         },
         {
             "id": "example-5",
@@ -164,7 +262,15 @@ def site_by_id(site_id: str):
 
 
 def public_sites():
-    return [{"id": site["id"], "name": site["name"], "enabled": site["enabled"]} for site in SITES]
+    return [
+        {
+            "id": site["id"],
+            "name": site["name"],
+            "group": site.get("group") or "",
+            "enabled": site["enabled"],
+        }
+        for site in SITES
+    ]
 
 
 def site_for_domain(domain: str):
@@ -712,6 +818,52 @@ def extract_cards(text: str):
     return items[:PAGE_SIZE]
 
 
+
+def extract_91porn_cards(text: str, site: str, limit: int) -> list:
+    """Cards on 91porn. Each is a well with a view_video.php link."""
+    root = (site or "").rstrip("/")
+    items = []
+    seen = set()
+    parts = re.split(r'<div class="well well-sm videos-text-align\b', text or "", flags=re.I)[1:]
+    for part in parts:
+        window = part[:8000]
+        href_match = re.search(r'href="([^"]*?view_video\.php\?[^"]*viewkey=[^"&]+)', window, re.I)
+        if not href_match:
+            continue
+        href = _abs_site_url(html.unescape(href_match.group(1)), root)
+        parsed = urlparse(href)
+        key_match = re.search(r"[?&]viewkey=([^&]+)", parsed.query, re.I)
+        if not key_match:
+            continue
+        slug = unquote(key_match.group(1)).strip()
+        if not slug or slug.lower() in seen:
+            continue
+        image_match = re.search(
+            r'(?:data-src|src)="(https?://[^"]+\.(?:jpg|jpeg|png|webp)(?:\?[^"]*)?)"',
+            window,
+            re.I,
+        )
+        title_match = re.search(
+            r'<span class="video-title[^"]*">(.*?)</span>',
+            window,
+            re.I | re.S,
+        )
+        duration_match = re.search(r'<span class="duration">(.*?)</span>', window, re.I | re.S)
+        title = _plain_text(title_match.group(1)) if title_match else slug
+        meta = _plain_text(duration_match.group(1)) if duration_match else ""
+        seen.add(slug.lower())
+        items.append({
+            "href": href.split("#", 1)[0],
+            "img": image_match.group(1) if image_match else "",
+            "title": title or slug,
+            "slug": slug,
+            "meta": meta,
+        })
+        if len(items) >= limit:
+            break
+    return items
+
+
 def _plain_text(fragment: str) -> str:
     return html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", fragment or ""))).strip()
 
@@ -808,6 +960,8 @@ def cards_for_page(text: str, site: str) -> list:
         return extract_jable_cards(text, site, site_page_size(entry))
     if entry and entry.get("id") == "supjav":
         return extract_supjav_cards(text, site, site_page_size(entry))
+    if entry and entry.get("id") == "91porn":
+        return extract_91porn_cards(text, site, site_page_size(entry))
     return extract_cards(text)
 
 
@@ -1054,8 +1208,13 @@ _M3U8_RE = re.compile(r"https?://[^\\'\"\s>]+\.m3u8[^\\'\"\s>]*", re.I)
 
 
 def video_slug(url: str) -> str:
-    """Slug from /cn/{title}, /videos/{slug}/, or /{id}.html."""
-    path = unquote(urlparse(url).path)
+    """Slug from /cn/{title}, /videos/{slug}/, /{id}.html, or view_video.php?viewkey=."""
+    parsed = urlparse(url)
+    key_match = re.search(r"[?&]viewkey=([^&]+)", parsed.query or "", re.I)
+    if key_match and "view_video.php" in (parsed.path or "").lower():
+        slug = unquote(key_match.group(1)).strip()
+        return slug if slug else ""
+    path = unquote(parsed.path)
     html_match = _SUPJAV_VIDEO_PATH_RE.search(path)
     if html_match:
         slug = html_match.group(1).strip()
@@ -3453,6 +3612,155 @@ refresh();
 </body></html>"""
 
 
+
+X_BEARER = (
+    "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs"
+    "%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
+)
+X_SEARCH_ID = "gkjsKepM6gl_HmFWoWKfgg"
+X_PAGE_SIZE = 15
+
+
+def load_x_session() -> dict:
+    if not X_SESSION_PATH.is_file():
+        return {}
+    try:
+        data = json.loads(X_SESSION_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_x_session(data: dict) -> None:
+    X_SESSION_PATH.write_text(json.dumps(data), encoding="utf-8")
+
+
+def x_logged_in() -> bool:
+    data = load_x_session()
+    return bool(data.get("auth_token") and data.get("ct0"))
+
+
+def _x_headers(session: dict) -> dict:
+    return {
+        "authorization": f"Bearer {X_BEARER}",
+        "x-csrf-token": session.get("ct0") or "",
+        "cookie": f"auth_token={session.get('auth_token')}; ct0={session.get('ct0')}",
+        "user-agent": UA,
+        "accept": "*/*",
+        "referer": "https://x.com/",
+    }
+
+
+def _walk_videos(node, found):
+    if isinstance(node, dict):
+        media = node.get("video_info") or node.get("media_info")
+        if isinstance(media, dict) and media.get("variants"):
+            variants = [v for v in media["variants"] if isinstance(v, dict) and v.get("url")]
+            mp4s = [v for v in variants if "mp4" in (v.get("content_type") or "")]
+            best = max(mp4s, key=lambda v: int(v.get("bitrate") or 0), default=None)
+            if best:
+                found.append(best["url"])
+        for value in node.values():
+            _walk_videos(value, found)
+    elif isinstance(node, list):
+        for item in node:
+            _walk_videos(item, found)
+
+
+def _tweet_cards(payload: dict) -> list:
+    items = []
+    instructions = (
+        (((payload.get("data") or {}).get("search_by_raw_query") or {}).get("search_timeline") or {}).get("timeline") or {}
+    ).get("instructions") or []
+    entries = []
+    for inst in instructions:
+        entries.extend(inst.get("entries") or [])
+    cursor = ""
+    for entry in entries:
+        content = entry.get("content") or {}
+        if content.get("cursorType") == "Bottom" or content.get("entryType") == "TimelineTimelineCursor":
+            cursor = content.get("value") or cursor
+            continue
+        result = (((content.get("itemContent") or {}).get("tweet_results") or {}).get("result") or {})
+        if result.get("__typename") == "TweetWithVisibilityResults":
+            result = result.get("tweet") or {}
+        legacy = result.get("legacy") or {}
+        urls = []
+        _walk_videos(result, urls)
+        if not urls:
+            continue
+        user = (((result.get("core") or {}).get("user_results") or {}).get("result") or {}).get("legacy") or {}
+        screen = user.get("screen_name") or ""
+        text = legacy.get("full_text") or legacy.get("text") or ""
+        media = ((legacy.get("extended_entities") or {}).get("media") or [{}])[0]
+        thumb = media.get("media_url_https") or media.get("media_url") or ""
+        tweet_id = legacy.get("id_str") or result.get("rest_id") or ""
+        items.append({
+            "id": tweet_id,
+            "text": text[:180],
+            "user": screen,
+            "thumb": thumb,
+            "url": urls[0],
+            "href": f"https://x.com/{screen}/status/{tweet_id}" if screen and tweet_id else "",
+        })
+        if len(items) >= X_PAGE_SIZE:
+            break
+    return items, cursor
+
+
+def fetch_x_videos(query: str, cursor: str) -> dict:
+    session = load_x_session()
+    if not session.get("auth_token") or not session.get("ct0"):
+        return {"ok": False, "error": "Not logged in"}
+    variables = {
+        "rawQuery": query or "filter:videos",
+        "count": X_PAGE_SIZE,
+        "querySource": "typed_query",
+        "product": "Latest",
+    }
+    if cursor:
+        variables["cursor"] = cursor
+    params = {
+        "variables": json.dumps(variables, separators=(",", ":")),
+        "features": json.dumps({
+            "responsive_web_graphql_timeline_navigation_enabled": True,
+        }, separators=(",", ":")),
+    }
+    url = f"https://x.com/i/api/graphql/{X_SEARCH_ID}/SearchTimeline?" + urlencode(params)
+    try:
+        import requests
+        resp = requests.get(url, headers=_x_headers(session), timeout=20)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    if resp.status_code != 200:
+        return {"ok": False, "error": f"X returned {resp.status_code}"}
+    try:
+        payload = resp.json()
+    except ValueError:
+        return {"ok": False, "error": "X returned non-JSON"}
+    items, next_cursor = _tweet_cards(payload)
+    return {"ok": True, "videos": items, "cursor": next_cursor}
+
+
+def download_x_video(url: str, slug: str) -> dict:
+    folder = DOWNLOAD_DIR / "x"
+    folder.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", slug or "video")[:80] or "video"
+    dest = folder / f"{safe}.mp4"
+    try:
+        import requests
+        resp = requests.get(url, headers={"user-agent": UA, "referer": "https://x.com/"}, timeout=60, stream=True)
+        if resp.status_code != 200:
+            return {"ok": False, "detail": f"Download failed ({resp.status_code})"}
+        with dest.open("wb") as handle:
+            for chunk in resp.iter_content(1024 * 256):
+                if chunk:
+                    handle.write(chunk)
+    except Exception as exc:
+        return {"ok": False, "detail": str(exc)}
+    return {"ok": True, "output": str(dest)}
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -3486,16 +3794,66 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/proxy":
             self.serve_proxy()
             return
+        if parsed.path == "/api/x/status":
+            self.send_json(200, {"ok": True, "logged_in": x_logged_in()})
+            return
+        if parsed.path == "/api/x/videos":
+            qs = parse_qs(parsed.query)
+            query = (qs.get("q") or ["filter:videos"])[0]
+            cursor = (qs.get("cursor") or [""])[0]
+            self.send_json(200, fetch_x_videos(query, cursor))
+            return
         self.send_bytes(404, error_page("Not found"), "text/html; charset=utf-8", [])
 
     def do_POST(self):
-        if urlparse(self.path).path == "/api/download":
+        path = urlparse(self.path).path
+        if path == "/api/download":
             self.serve_download(start=True)
             return
-        if urlparse(self.path).path == "/api/home-more":
+        if path == "/api/home-more":
             self.serve_home_more()
             return
+        if path == "/api/x/login":
+            self.serve_x_login()
+            return
+        if path == "/api/x/logout":
+            save_x_session({})
+            self.send_json(200, {"ok": True, "logged_in": False})
+            return
+        if path == "/api/x/download":
+            self.serve_x_download()
+            return
         self.send_bytes(404, error_page("Not found"), "text/html; charset=utf-8", [])
+
+    def serve_x_login(self):
+        length = int(self.headers.get("Content-Length") or "0")
+        if length > 20000:
+            self.send_json(400, {"ok": False, "detail": "Request is too large"})
+            return
+        body = self.rfile.read(length) if length else b""
+        form = parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True)
+        auth = (form.get("auth_token") or [""])[0].strip()
+        ct0 = (form.get("ct0") or [""])[0].strip()
+        if not auth or not ct0:
+            self.send_json(400, {"ok": False, "detail": "Need auth_token and ct0"})
+            return
+        save_x_session({"auth_token": auth, "ct0": ct0})
+        self.send_json(200, {"ok": True, "logged_in": True})
+
+    def serve_x_download(self):
+        length = int(self.headers.get("Content-Length") or "0")
+        if length > 20000:
+            self.send_json(400, {"ok": False, "detail": "Request is too large"})
+            return
+        body = self.rfile.read(length) if length else b""
+        form = parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True)
+        url = (form.get("url") or [""])[0].strip()
+        slug = (form.get("slug") or ["video"])[0].strip()
+        if not url.startswith("https://"):
+            self.send_json(400, {"ok": False, "detail": "Bad video URL"})
+            return
+        self.send_json(200, download_x_video(url, slug))
+
 
     def do_OPTIONS(self):
         if urlparse(self.path).path not in ("/api/download", "/api/downloads", "/api/folders", "/api/home-more"):
@@ -3778,7 +4136,7 @@ class Handler(BaseHTTPRequestHandler):
                         items = cards_for_page(text, site)
                 elif is_result_list(final_url, text, site):
                     items = cards_for_page(text, site)
-            elif matched and matched.get("id") == "supjav":
+            elif matched and matched.get("id") in ("supjav", "91porn"):
                 if is_result_list(final_url, text, site) or is_home:
                     items = cards_for_page(text, site)
             else:

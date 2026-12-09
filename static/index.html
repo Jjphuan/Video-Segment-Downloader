@@ -88,6 +88,103 @@
       color: white;
     }
 
+    .tab-group {
+      position: relative;
+      flex: none;
+    }
+
+    .tab-group > button {
+      height: 34px;
+      padding: 0 14px;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--muted);
+      font: inherit;
+      font-weight: 650;
+      cursor: default;
+    }
+
+    .tab-group > button:hover,
+    .tab-group:hover > button,
+    .tab-group > button[aria-expanded="true"] {
+      color: var(--text);
+      background: #1c2433;
+    }
+
+    .tab-group > button[data-has-active="true"] {
+      color: white;
+      background: #243044;
+    }
+
+    .dropdown {
+      display: none;
+      position: absolute;
+      top: 100%;
+      left: 0;
+      min-width: 160px;
+      margin-top: 0;
+      padding: 6px;
+      padding-top: 10px;
+      background: #1a2030;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+      z-index: 20;
+    }
+
+    .tab-group:hover .dropdown,
+    .tab-group:focus-within .dropdown {
+      display: grid;
+      gap: 2px;
+    }
+
+    .dropdown button {
+      width: 100%;
+      height: 32px;
+      padding: 0 12px;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--muted);
+      font: inherit;
+      font-weight: 600;
+      text-align: left;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .dropdown button:hover {
+      background: #243044;
+      color: white;
+    }
+
+    .dropdown button[aria-selected="true"] {
+      background: #243044;
+      color: white;
+    }
+
+    .x-tab svg { width: 14px; height: 14px; margin-right: 6px; fill: currentColor; vertical-align: -2px; }
+    .x-panel { padding: 18px; overflow: auto; }
+    .x-panel[hidden] { display: none; }
+    .x-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+    .x-head h2 { margin: 0; font-size: 16px; display: flex; align-items: center; gap: 8px; }
+    .x-form, .x-tools { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+    .x-form input, .x-tools input { height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line); background: #121722; color: var(--text); }
+    .x-form button, .x-tools button, .x-card button { height: 36px; padding: 0 12px; border: 0; border-radius: 8px; background: #243044; color: white; cursor: pointer; font: inherit; font-weight: 650; }
+    .x-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
+    .x-card { background: #141a24; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; display: flex; flex-direction: column; }
+    .x-card img { width: 100%; height: 130px; object-fit: cover; background: #0c1017; }
+    .x-card .body { padding: 10px; display: grid; gap: 6px; }
+    .x-card .user { color: var(--muted); font-size: 12px; }
+    .x-card .text { font-size: 13px; line-height: 1.35; min-height: 34px; }
+    .x-note { color: var(--muted); font-size: 13px; margin: 0 0 12px; }
+    .dropdown .empty {
+      padding: 6px 12px;
+      color: #5c677a;
+      font-size: 12px;
+    }
+
     #dl-badge {
       display: inline-grid;
       place-items: center;
@@ -352,6 +449,33 @@
       <p></p>
     </div>
     <div id="loading" hidden>Loading page…</div>
+    <section id="x-panel" class="x-panel" hidden>
+      <div class="x-head">
+        <h2>
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>
+          X Videos
+        </h2>
+        <button type="button" id="x-logout" hidden>Log out</button>
+      </div>
+      <div id="x-login">
+        <p class="x-note">Paste the <code>auth_token</code> and <code>ct0</code> cookies from a logged-in x.com tab (DevTools → Application → Cookies). The session is stored locally.</p>
+        <form class="x-form" id="x-login-form">
+          <input id="x-auth" name="auth_token" placeholder="auth_token" autocomplete="off" required>
+          <input id="x-ct0" name="ct0" placeholder="ct0" autocomplete="off" required>
+          <button type="submit">Save session</button>
+        </form>
+      </div>
+      <div id="x-list" hidden>
+        <form class="x-tools" id="x-search-form">
+          <input id="x-query" value="filter:videos" placeholder="Search videos">
+          <button type="submit">Search</button>
+        </form>
+        <div class="x-grid" id="x-grid"></div>
+        <div class="x-tools">
+          <button type="button" id="x-more" hidden>Next 15</button>
+        </div>
+      </div>
+    </section>
     <section id="downloads-panel" hidden>
       <div class="dl-head" id="download-summary">Downloads</div>
       <div class="dl-body">
@@ -391,15 +515,56 @@
     const downloadsPanel = document.getElementById("downloads-panel");
     let active = sites.find((site) => site.enabled) || sites[0];
 
-    sites.forEach((site) => {
-      const tab = document.createElement("button");
-      tab.type = "button";
-      tab.textContent = site.name;
-      tab.dataset.id = site.id;
-      tab.setAttribute("aria-selected", site.id === active.id ? "true" : "false");
-      tab.addEventListener("click", () => selectSite(site));
-      tabs.appendChild(tab);
-    });
+    const GROUP_ORDER = ["JAPAN", "CHINESE", "KOREAN", "HENTAI"];
+    const groups = {};
+    for (const name of GROUP_ORDER) groups[name] = [];
+    for (const site of sites) {
+      const key = site.group || "EXAMPLE 4";
+      if (!groups[key]) groups[key] = [];
+      groups[key].push(site);
+    }
+
+    for (const name of GROUP_ORDER) {
+      const wrap = document.createElement("div");
+      wrap.className = "tab-group";
+      const main = document.createElement("button");
+      main.type = "button";
+      main.textContent = name;
+      main.setAttribute("aria-haspopup", "true");
+      main.setAttribute("aria-expanded", "false");
+      wrap.appendChild(main);
+
+      const menu = document.createElement("div");
+      menu.className = "dropdown";
+      const members = groups[name] || [];
+      if (members.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "empty";
+        empty.textContent = "Empty";
+        menu.appendChild(empty);
+      } else {
+        for (const site of members) {
+          const tab = document.createElement("button");
+          tab.type = "button";
+          tab.textContent = site.name;
+          tab.dataset.id = site.id;
+          tab.setAttribute("aria-selected", site.id === active.id ? "true" : "false");
+          tab.addEventListener("click", () => selectSite(site));
+          menu.appendChild(tab);
+        }
+      }
+      wrap.appendChild(menu);
+      tabs.appendChild(wrap);
+    }
+
+    const xTab = document.createElement("button");
+    xTab.type = "button";
+    xTab.id = "x-tab";
+    xTab.className = "x-tab";
+    xTab.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>X';
+    xTab.setAttribute("aria-selected", "false");
+    xTab.addEventListener("click", () => openX());
+    tabs.appendChild(xTab);
 
     const downloadsTab = document.createElement("button");
     downloadsTab.type = "button";
@@ -412,6 +577,110 @@
     downloadsTab.setAttribute("aria-selected", "false");
     downloadsTab.addEventListener("click", () => openDownloads());
     tabs.appendChild(downloadsTab);
+
+    const xPanel = document.getElementById("x-panel");
+    const xLogin = document.getElementById("x-login");
+    const xList = document.getElementById("x-list");
+    const xGrid = document.getElementById("x-grid");
+    const xMore = document.getElementById("x-more");
+    let xCursor = "";
+
+    function showX(loggedIn) {
+      downloadsPanel.hidden = true;
+      empty.hidden = true;
+      loading.hidden = true;
+      frame.hidden = true;
+      xPanel.hidden = false;
+      xLogin.hidden = loggedIn;
+      xList.hidden = !loggedIn;
+      document.getElementById("x-logout").hidden = !loggedIn;
+      xTab.setAttribute("aria-selected", "true");
+      for (const tab of tabs.querySelectorAll("button")) {
+        if (tab !== xTab) tab.setAttribute("aria-selected", "false");
+      }
+    }
+
+    async function openX() {
+      const res = await fetch("/api/x/status");
+      const data = await res.json();
+      showX(!!data.logged_in);
+      if (data.logged_in) loadXVideos(false);
+    }
+
+    async function loadXVideos(more) {
+      const query = document.getElementById("x-query").value.trim() || "filter:videos";
+      const params = new URLSearchParams({ q: query });
+      if (more && xCursor) params.set("cursor", xCursor);
+      const res = await fetch("/api/x/videos?" + params);
+      const data = await res.json();
+      if (!data.ok) {
+        xGrid.innerHTML = "";
+        const note = document.createElement("p");
+        note.className = "x-note";
+        note.textContent = data.error || "Could not load videos.";
+        xGrid.appendChild(note);
+        return;
+      }
+      if (!more) xGrid.innerHTML = "";
+      xCursor = data.cursor || "";
+      xMore.hidden = !xCursor;
+      for (const video of data.videos || []) {
+        const card = document.createElement("article");
+        card.className = "x-card";
+        if (video.thumb) {
+          const img = document.createElement("img");
+          img.src = video.thumb;
+          img.alt = "";
+          card.appendChild(img);
+        }
+        const body = document.createElement("div");
+        body.className = "body";
+        const user = document.createElement("div");
+        user.className = "user";
+        user.textContent = video.user ? "@" + video.user : "X";
+        const textEl = document.createElement("div");
+        textEl.className = "text";
+        textEl.textContent = video.text || "";
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = "Download";
+        button.addEventListener("click", () => downloadX(video));
+        body.append(user, textEl, button);
+        card.appendChild(body);
+        xGrid.appendChild(card);
+      }
+    }
+
+    async function downloadX(video) {
+      const body = new URLSearchParams({ url: video.url, slug: video.id || "video" });
+      const res = await fetch("/api/x/download", { method: "POST", body });
+      const data = await res.json();
+      setStatus(data.ok ? "Saved " + (data.output || "") : (data.detail || "Download failed"), data.ok ? "ok" : "bad");
+    }
+
+    document.getElementById("x-login-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const body = new URLSearchParams(new FormData(event.target));
+      const res = await fetch("/api/x/login", { method: "POST", body });
+      const data = await res.json();
+      if (!data.ok) {
+        setStatus(data.detail || "Login failed", "bad");
+        return;
+      }
+      showX(true);
+      loadXVideos(false);
+    });
+    document.getElementById("x-logout").addEventListener("click", async () => {
+      await fetch("/api/x/logout", { method: "POST" });
+      showX(false);
+    });
+    document.getElementById("x-search-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      xCursor = "";
+      loadXVideos(false);
+    });
+    xMore.addEventListener("click", () => loadXVideos(true));
+
 
     function setStatus(text, kind) {
       statusEl.textContent = text;
@@ -432,9 +701,15 @@
         const on = downloads ? tab.id === "downloads-tab" : tab.dataset.id === active.id;
         tab.setAttribute("aria-selected", on ? "true" : "false");
       }
+      for (const group of tabs.querySelectorAll(".tab-group")) {
+        const has = !downloads && !!group.querySelector('button[aria-selected="true"]');
+        const main = group.querySelector(":scope > button");
+        if (main) main.dataset.hasActive = has ? "true" : "false";
+      }
     }
 
     function selectSite(site) {
+      if (typeof xPanel !== "undefined") xPanel.hidden = true;
       active = site;
       input.value = "";
       markTabs(false);
@@ -606,6 +881,7 @@
     }
 
     function openDownloads() {
+      if (typeof xPanel !== "undefined") xPanel.hidden = true;
       if (controller) controller.abort();
       controller = null;
       markTabs(true);
@@ -648,9 +924,7 @@
     const requested = sites.find((site) => site.id === initial.get("site"));
     if (requested) {
       active = requested;
-      for (const tab of tabs.querySelectorAll("button")) {
-        tab.setAttribute("aria-selected", tab.dataset.id === active.id ? "true" : "false");
-      }
+      markTabs(false);
     }
     const initialQuery = initial.get("q") || "";
     if (initialQuery) input.value = initialQuery;
