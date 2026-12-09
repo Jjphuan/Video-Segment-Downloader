@@ -1,3 +1,5 @@
 *.\download_hls.py
 downloads/
 ffmpeg/x_session.json
+ffmpeg/*.exe
+__pycache__/
