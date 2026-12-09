@@ -101,7 +101,7 @@ def build_sites():
     """One entry per top-bar tab. Later tabs only need these fields filled in."""
     missav = root_domain(os.environ.get("MISSAV_DOMAIN", "https://missav.live"))
     jable = root_domain(os.environ.get("JABLE_DOMAIN", "https://jable.tv"))
-    supjav = root_domain(os.environ.get("SUPJAV_DOMAIN", "https://supjav.com"))
+    supjav = root_domain(os.environ.get("SUPJAV_DOMAIN", "https://supjav.com/zh"))
     return [
         {
             "id": "missav",
@@ -137,6 +137,14 @@ def build_sites():
         {
             "id": "example-4",
             "name": "Example 4",
+            "domain": "",
+            "home": "/",
+            "search": "/search/{query}",
+            "enabled": False,
+        },
+        {
+            "id": "example-5",
+            "name": "Example 5",
             "domain": "",
             "home": "/",
             "search": "/search/{query}",
@@ -872,6 +880,24 @@ def jable_related(text: str, site: str, slug: str) -> list:
     return [item for item in extract_jable_cards(body, site, 16) if item["slug"].lower() != current]
 
 
+def supjav_preview_url(title: str) -> str:
+    """Match a catalogue code to the short clips used by the existing viewer.
+
+    Supjav's numeric post IDs are not media IDs. Use the title rather than
+    cover filenames, which can have extra digits for duplicate uploads.
+    Unknown codes deliberately keep their cover instead of guessing a clip.
+    """
+    fc2 = re.search(r"\bFC2[\s_-]*PPV[\s_-]*(\d{5,9})\b", title or "", re.I)
+    code = re.search(r"\b([A-Z]{2,12})-(\d{2,7})\b", title or "", re.I)
+    if fc2:
+        slug = f"fc2-ppv-{fc2.group(1)}"
+    elif code:
+        slug = code.group(0).lower()
+    else:
+        return ""
+    return f"https://d.surrit.com/{slug}/preview.mp4"
+
+
 def extract_supjav_cards(text: str, site: str, limit: int) -> list:
     """Cards inside div.post. Watch URLs are /{id}.html."""
     root = (site or "").rstrip("/")
@@ -927,7 +953,7 @@ def extract_supjav_cards(text: str, site: str, limit: int) -> list:
             "title": title or slug,
             "slug": slug,
             "meta": meta,
-            "preview": "",
+            "preview": supjav_preview_url(title),
         })
         if len(items) >= limit:
             break
@@ -1328,7 +1354,7 @@ a.view, .view {{
   transition: transform 0.2s ease;
 }}
 .thumb video {{ position: absolute; inset: 0; z-index: 1; display: none; background: #000; }}
-ol .card:hover video {{ display: block; }}
+ol .card:hover video.preview-playing {{ display: block; }}
 ol .card:hover .thumb img {{ transform: scale(1.04); }}
 .time {{
   position: absolute; z-index: 2; right: 6px; bottom: 6px;
@@ -1437,13 +1463,19 @@ function bindCard(card) {{
   if (card.dataset.bound) return;
   card.dataset.bound = "1";
   const video = card.querySelector("video");
-    card.addEventListener("mouseenter", () => {{
+  video.addEventListener("playing", () => {{
+    if (card.matches(":hover")) video.classList.add("preview-playing");
+    else video.pause();
+  }});
+  video.addEventListener("error", () => video.classList.remove("preview-playing"));
+  card.addEventListener("mouseenter", () => {{
     if (!card.dataset.preview) return;
     if (!video.getAttribute("src")) video.src = card.dataset.preview;
     const play = video.play();
-    if (play) play.catch(() => {{}});
+    if (play) play.catch(() => video.classList.remove("preview-playing"));
   }});
   card.addEventListener("mouseleave", () => {{
+    video.classList.remove("preview-playing");
     video.pause();
     try {{ video.currentTime = 0; }} catch (err) {{}}
   }});
@@ -2150,13 +2182,19 @@ def render_video_page(
 <script>
 document.querySelectorAll("a[data-preview]").forEach((link) => {
   const video = link.querySelector("video");
+  video.addEventListener("playing", () => {
+    if (link.matches(":hover")) video.classList.add("preview-playing");
+    else video.pause();
+  });
+  video.addEventListener("error", () => video.classList.remove("preview-playing"));
   link.addEventListener("mouseenter", () => {
     if (!link.dataset.preview) return;
     if (!video.getAttribute("src")) video.src = link.dataset.preview;
     const play = video.play();
-    if (play) play.catch(() => {});
+    if (play) play.catch(() => video.classList.remove("preview-playing"));
   });
   link.addEventListener("mouseleave", () => {
+    video.classList.remove("preview-playing");
     video.pause();
     try { video.currentTime = 0; } catch (err) {}
   });
@@ -2229,7 +2267,7 @@ ol a {{ min-width: 0; text-decoration: none; color: inherit; }}
 .thumb {{ position: relative; width: 100%; aspect-ratio: 16 / 9; overflow: hidden; border-radius: 8px; background: #1a1f2b; }}
 .thumb img, .thumb video {{ width: 100%; height: 100%; object-fit: cover; background: #1a1f2b; display: block; }}
 .thumb video {{ position: absolute; inset: 0; display: none; background: #000; }}
-ol a:hover video {{ display: block; }}
+ol a:hover video.preview-playing {{ display: block; }}
 .time {{
   position: absolute; z-index: 2; right: 4px; bottom: 4px;
   border-radius: 4px; padding: 1px 4px; background: rgba(0, 0, 0, 0.78); color: #fff;
