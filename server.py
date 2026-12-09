@@ -110,6 +110,8 @@ def build_sites():
     sexbjcam = root_domain(os.environ.get("SEXBJCAM_DOMAIN", "https://sexbjcam.com"))
     koreanbj = root_domain(os.environ.get("KOREANBJ_DOMAIN", "https://ww1.koreanbj.club"))
     koreanpornmovie = root_domain(os.environ.get("KOREANPORNMOVIE_DOMAIN", "https://koreanpornmovie.com"))
+    hanimetv = root_domain(os.environ.get("HANIMETV_DOMAIN", "https://hanime.tv"))
+    hanime1 = root_domain(os.environ.get("HANIME1_DOMAIN", "https://hanime1.me"))
     return [
         {
             "id": "missav",
@@ -217,6 +219,26 @@ def build_sites():
             "watch": "/{slug}/",
             "page_style": "wordpress",
             "enabled": bool(koreanpornmovie),
+        },
+        {
+            "id": "hanimetv",
+            "name": "Hanime.tv",
+            "group": "HENTAI",
+            "domain": hanimetv,
+            "home": "/",
+            "search": "/search?q={query}",
+            "watch": "/videos/hentai/{slug}",
+            "enabled": bool(hanimetv),
+        },
+        {
+            "id": "hanime1",
+            "name": "Hanime1.me",
+            "group": "HENTAI",
+            "domain": hanime1,
+            "home": "/",
+            "search": "/search?query={query}",
+            "watch": "/watch?v={slug}",
+            "enabled": bool(hanime1),
         },
     ]
 
