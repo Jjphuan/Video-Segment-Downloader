@@ -88,6 +88,88 @@
       color: white;
     }
 
+    .tab-group {
+      position: relative;
+      flex: none;
+    }
+
+    .tab-group > button {
+      height: 34px;
+      padding: 0 14px;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--muted);
+      font: inherit;
+      font-weight: 650;
+      cursor: default;
+    }
+
+    .tab-group > button:hover,
+    .tab-group:hover > button,
+    .tab-group > button[aria-expanded="true"] {
+      color: var(--text);
+      background: #1c2433;
+    }
+
+    .tab-group > button[data-has-active="true"] {
+      color: white;
+      background: #243044;
+    }
+
+    .dropdown {
+      display: none;
+      position: absolute;
+      top: 100%;
+      left: 0;
+      min-width: 160px;
+      margin-top: 0;
+      padding: 6px;
+      padding-top: 10px;
+      background: #1a2030;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+      z-index: 20;
+    }
+
+    .tab-group:hover .dropdown,
+    .tab-group:focus-within .dropdown {
+      display: grid;
+      gap: 2px;
+    }
+
+    .dropdown button {
+      width: 100%;
+      height: 32px;
+      padding: 0 12px;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--muted);
+      font: inherit;
+      font-weight: 600;
+      text-align: left;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .dropdown button:hover {
+      background: #243044;
+      color: white;
+    }
+
+    .dropdown button[aria-selected="true"] {
+      background: #243044;
+      color: white;
+    }
+
+    .dropdown .empty {
+      padding: 6px 12px;
+      color: #5c677a;
+      font-size: 12px;
+    }
+
     #dl-badge {
       display: inline-grid;
       place-items: center;
@@ -391,15 +473,47 @@
     const downloadsPanel = document.getElementById("downloads-panel");
     let active = sites.find((site) => site.enabled) || sites[0];
 
-    sites.forEach((site) => {
-      const tab = document.createElement("button");
-      tab.type = "button";
-      tab.textContent = site.name;
-      tab.dataset.id = site.id;
-      tab.setAttribute("aria-selected", site.id === active.id ? "true" : "false");
-      tab.addEventListener("click", () => selectSite(site));
-      tabs.appendChild(tab);
-    });
+    const GROUP_ORDER = ["JAPAN", "CHINESE", "EXAMPLE 3", "EXAMPLE 4"];
+    const groups = {};
+    for (const name of GROUP_ORDER) groups[name] = [];
+    for (const site of sites) {
+      const key = site.group || "EXAMPLE 4";
+      if (!groups[key]) groups[key] = [];
+      groups[key].push(site);
+    }
+
+    for (const name of GROUP_ORDER) {
+      const wrap = document.createElement("div");
+      wrap.className = "tab-group";
+      const main = document.createElement("button");
+      main.type = "button";
+      main.textContent = name;
+      main.setAttribute("aria-haspopup", "true");
+      main.setAttribute("aria-expanded", "false");
+      wrap.appendChild(main);
+
+      const menu = document.createElement("div");
+      menu.className = "dropdown";
+      const members = groups[name] || [];
+      if (members.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "empty";
+        empty.textContent = "Empty";
+        menu.appendChild(empty);
+      } else {
+        for (const site of members) {
+          const tab = document.createElement("button");
+          tab.type = "button";
+          tab.textContent = site.name;
+          tab.dataset.id = site.id;
+          tab.setAttribute("aria-selected", site.id === active.id ? "true" : "false");
+          tab.addEventListener("click", () => selectSite(site));
+          menu.appendChild(tab);
+        }
+      }
+      wrap.appendChild(menu);
+      tabs.appendChild(wrap);
+    }
 
     const downloadsTab = document.createElement("button");
     downloadsTab.type = "button";
@@ -431,6 +545,11 @@
       for (const tab of tabs.querySelectorAll("button")) {
         const on = downloads ? tab.id === "downloads-tab" : tab.dataset.id === active.id;
         tab.setAttribute("aria-selected", on ? "true" : "false");
+      }
+      for (const group of tabs.querySelectorAll(".tab-group")) {
+        const has = !downloads && !!group.querySelector('button[aria-selected="true"]');
+        const main = group.querySelector(":scope > button");
+        if (main) main.dataset.hasActive = has ? "true" : "false";
       }
     }
 
@@ -648,9 +767,7 @@
     const requested = sites.find((site) => site.id === initial.get("site"));
     if (requested) {
       active = requested;
-      for (const tab of tabs.querySelectorAll("button")) {
-        tab.setAttribute("aria-selected", tab.dataset.id === active.id ? "true" : "false");
-      }
+      markTabs(false);
     }
     const initialQuery = initial.get("q") || "";
     if (initialQuery) input.value = initialQuery;

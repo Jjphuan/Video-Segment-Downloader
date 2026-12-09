@@ -4,7 +4,7 @@ Local viewer for the configured sites.
 
     python server.py
 
-Set MISSAV_DOMAIN, JABLE_DOMAIN, SUPJAV_DOMAIN, or PORN91_DOMAIN (or put them in a .env file
+Set MISSAV_DOMAIN, JABLE_DOMAIN, SUPJAV_DOMAIN, PORN91_DOMAIN, PO85_DOMAIN, or XCHINA_DOMAIN (or put them in a .env file
 next to this script). Missav home is {MISSAV_DOMAIN}/dm247/cn and search is
 {MISSAV_DOMAIN}/cn/search/{query}. Jable home is {JABLE_DOMAIN}/ and search is
 {JABLE_DOMAIN}/search/?q={query}. Supjav home is {SUPJAV_DOMAIN}/ and search
@@ -98,15 +98,18 @@ read_env_file()
 
 
 def build_sites():
-    """One entry per top-bar tab. Later tabs only need these fields filled in."""
+    """One entry per sub-tab. Main tabs are groups; hover opens the dropdown."""
     missav = root_domain(os.environ.get("MISSAV_DOMAIN", "https://missav.live"))
     jable = root_domain(os.environ.get("JABLE_DOMAIN", "https://jable.tv"))
     supjav = root_domain(os.environ.get("SUPJAV_DOMAIN", "https://supjav.com"))
     porn91 = root_domain(os.environ.get("PORN91_DOMAIN", "https://91porn.com"))
+    po85 = root_domain(os.environ.get("PO85_DOMAIN", "https://www.85po.com"))
+    xchina = root_domain(os.environ.get("XCHINA_DOMAIN", "https://xchina.tube"))
     return [
         {
             "id": "missav",
             "name": "MISSAV",
+            "group": "JAPAN",
             "domain": missav,
             "home": "/dm247/cn",
             "search": "/cn/search/{query}",
@@ -116,6 +119,7 @@ def build_sites():
         {
             "id": "jable",
             "name": "JABLE",
+            "group": "JAPAN",
             "domain": jable,
             "home": "/",
             "search": "/search/?q={query}",
@@ -127,6 +131,7 @@ def build_sites():
         {
             "id": "supjav",
             "name": "SUPJAV",
+            "group": "JAPAN",
             "domain": supjav,
             "home": "/",
             "search": "/?s={query}",
@@ -137,12 +142,33 @@ def build_sites():
         },
         {
             "id": "91porn",
-            "name": "九色",
+            "name": "91PORN",
+            "group": "CHINESE",
             "domain": porn91,
             "home": "/",
             "search": "/search_result.php?search_id={query}&search_type=search_videos",
             "watch": "/view_video.php?viewkey={slug}",
             "enabled": bool(porn91),
+        },
+        {
+            "id": "85po",
+            "name": "85PO",
+            "group": "CHINESE",
+            "domain": po85,
+            "home": "/",
+            "search": "/search/{query}/",
+            "watch": "/v/{slug}/",
+            "enabled": bool(po85),
+        },
+        {
+            "id": "xchina",
+            "name": "XCHINA/CNPORN",
+            "group": "CHINESE",
+            "domain": xchina,
+            "home": "/",
+            "search": "/search?q={query}",
+            "watch": "/video/{slug}",
+            "enabled": bool(xchina),
         },
     ]
 
@@ -158,7 +184,15 @@ def site_by_id(site_id: str):
 
 
 def public_sites():
-    return [{"id": site["id"], "name": site["name"], "enabled": site["enabled"]} for site in SITES]
+    return [
+        {
+            "id": site["id"],
+            "name": site["name"],
+            "group": site.get("group") or "",
+            "enabled": site["enabled"],
+        }
+        for site in SITES
+    ]
 
 
 def site_for_domain(domain: str):
