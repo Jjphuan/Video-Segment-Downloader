@@ -4164,11 +4164,11 @@ class Handler(BaseHTTPRequestHandler):
 
         if looks_like_html(content_type, body):
             text = decode_body(body, content_type)
+            matched = site_for_domain(site)
             if matched and matched.get("id") == "91porn":
                 text = strip_91porn_chrome(text)
             slug = video_slug(final_url)
             playlist = find_m3u8(text) if slug else ""
-            matched = site_for_domain(site)
             if slug and not playlist and matched and matched.get("id") == "supjav":
                 playlist = supjav_playlist(text, site)
             if slug and (playlist or (matched and matched.get("id") == "supjav")):
