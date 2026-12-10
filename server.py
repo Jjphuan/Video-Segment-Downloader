@@ -889,6 +889,14 @@ def extract_cards(text: str):
 
 
 
+def strip_91porn_chrome(text: str) -> str:
+    """Drop the ad banners and the site navbar. The card list replaces them."""
+    text = re.sub(r'<div class="cont6\b.*?</div>\s*', "", text or "", flags=re.I | re.S)
+    text = re.sub(r'<div class="navbar\b.*?</div>\s*<div class="submenu\b.*?</div>\s*</div>', "", text, flags=re.I | re.S)
+    text = re.sub(r'<div class="navbar navbar-inverse\b.*?</div>\s*</div>\s*</div>', "", text, flags=re.I | re.S)
+    return text
+
+
 def extract_91porn_cards(text: str, site: str, limit: int) -> list:
     """Cards on 91porn. Each is a well with a view_video.php link."""
     root = (site or "").rstrip("/")
@@ -897,7 +905,7 @@ def extract_91porn_cards(text: str, site: str, limit: int) -> list:
     parts = re.split(r'<div class="well well-sm videos-text-align\b', text or "", flags=re.I)[1:]
     for part in parts:
         window = part[:8000]
-        href_match = re.search(r'href="([^"]*?view_video\.php\?[^"]*viewkey=[^"&]+)', window, re.I)
+        href_match = re.search(r'href="([^"]*?view_video\.php(?:\?|%3[Ff])[^"]*viewkey(?:=|%3[Dd])[^"&]+)', window, re.I)
         if not href_match:
             continue
         href = _abs_site_url(html.unescape(href_match.group(1)), root)
@@ -4156,6 +4164,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if looks_like_html(content_type, body):
             text = decode_body(body, content_type)
+            if matched and matched.get("id") == "91porn":
+                text = strip_91porn_chrome(text)
             slug = video_slug(final_url)
             playlist = find_m3u8(text) if slug else ""
             matched = site_for_domain(site)
@@ -4213,6 +4223,8 @@ class Handler(BaseHTTPRequestHandler):
                 and list_page_number(final_url, site) == 1
                 and "/search" not in path.lower()
             )
+            if matched and matched.get("id") == "91porn" and path in ("", "/index.php", "/index"):
+                is_home = True
             if matched and matched.get("id") == "jable":
                 if is_home:
                     sections = extract_jable_home(text, site)
