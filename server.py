@@ -583,37 +583,41 @@ def prepare_html(text: str, base: str, origin: str, token: str, site: str) -> st
     return text
 
 
-AGE_GATE_LABEL = "我已年满18岁，并且我不在中国大陆"
+AGE_GATE_LABEL = "我已年满18岁"
 _AGE_GATE_HREF_RE = re.compile(
-    r'<a\b[^>]*href="([^"]+)"[^>]*>.*?我已年满18岁，并且我不在中国大陆.*?</a>',
+    r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>.*?我已年满18岁.*?</a>',
     re.I | re.S,
 )
 
 
 def age_gate_target(html_text: str, base_url: str) -> str:
-    """Link the 91porn confirmation points at, resolved against the page."""
-    match = _AGE_GATE_HREF_RE.search(html_text or "")
-    if not match:
+    """Link the 91porn confirmation points at. Falls back to /index.php."""
+    source = html_text or ""
+    if "我已年满18岁" not in source:
         return ""
-    href = html.unescape(match.group(1)).strip()
-    if not href or href.lower().startswith(("javascript:", "#")):
-        return ""
-    return urljoin(base_url, href)
+    match = _AGE_GATE_HREF_RE.search(source)
+    if match:
+        href = html.unescape(match.group(1)).strip()
+        if href and not href.lower().startswith(("javascript:", "#")):
+            return urljoin(base_url, href)
+    return urljoin(base_url, "/index.php")
 
 
 AGE_GATE_SCRIPT = """
 <script>
 (function () {
-  var LABEL = "我已年满18岁，并且我不在中国大陆";
+  var LABEL = "我已年满18岁";
   function go() {
-    var links = document.querySelectorAll("a[href]");
+    var links = document.getElementsByTagName("a");
     for (var i = 0; i < links.length; i++) {
       var link = links[i];
-      var text = (link.textContent || "").replace(/\s+/g, "");
-      if (text.indexOf(LABEL) !== -1) {
-        location.href = link.href;
-        return true;
-      }
+      var text = (link.innerText || link.textContent || "").replace(/\s+/g, "");
+      if (text.indexOf(LABEL) === -1) continue;
+      var href = link.getAttribute("href") || link.href;
+      if (!href) continue;
+      try { link.click(); } catch (err) {}
+      try { location.replace(href); } catch (err) { location.href = href; }
+      return true;
     }
     return false;
   }
@@ -621,8 +625,8 @@ AGE_GATE_SCRIPT = """
     var tries = 0;
     var timer = setInterval(function () {
       tries += 1;
-      if (go() || tries > 20) clearInterval(timer);
-    }, 250);
+      if (go() || tries > 40) clearInterval(timer);
+    }, 200);
   }
 })();
 </script>
@@ -4221,6 +4225,8 @@ class Handler(BaseHTTPRequestHandler):
                         "sandbox allow-scripts allow-forms allow-popups allow-downloads",
                     )
                 )
+                if matched and matched.get("id") == "91porn" and AGE_GATE_LABEL in (text or ""):
+                    page += AGE_GATE_SCRIPT
                 self.send_bytes(
                     client_status,
                     page.encode("utf-8"),
