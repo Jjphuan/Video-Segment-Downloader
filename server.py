@@ -609,6 +609,16 @@ AGE_GATE_SCRIPT = """
 <script>
 (function () {
   var LABELS = ["我已年满18岁", "Yes, I am at least 18 years old", "18 years old"];
+  function original(href) {
+    try {
+      var parsed = new URL(href, location.href);
+      var raw = parsed.searchParams.get("url");
+      if (raw) return raw;
+      var origin = parsed.searchParams.get("origin");
+      if (origin) return origin.replace(/\/$/, "") + "/index.php";
+    } catch (err) {}
+    return href;
+  }
   function go() {
     var links = document.getElementsByTagName("a");
     for (var i = 0; i < links.length; i++) {
@@ -621,7 +631,7 @@ AGE_GATE_SCRIPT = """
       if (!hit) continue;
       var href = link.getAttribute("href") || link.href;
       if (!href) continue;
-      location.replace(href);
+      location.replace(original(href));
       return true;
     }
     return false;
