@@ -583,27 +583,47 @@ def prepare_html(text: str, base: str, origin: str, token: str, site: str) -> st
     return text
 
 
+AGE_GATE_LABEL = "我已年满18岁，并且我不在中国大陆"
+_AGE_GATE_HREF_RE = re.compile(
+    r'<a\b[^>]*href="([^"]+)"[^>]*>.*?我已年满18岁，并且我不在中国大陆.*?</a>',
+    re.I | re.S,
+)
+
+
+def age_gate_target(html_text: str, base_url: str) -> str:
+    """Link the 91porn confirmation points at, resolved against the page."""
+    match = _AGE_GATE_HREF_RE.search(html_text or "")
+    if not match:
+        return ""
+    href = html.unescape(match.group(1)).strip()
+    if not href or href.lower().startswith(("javascript:", "#")):
+        return ""
+    return urljoin(base_url, href)
+
+
 AGE_GATE_SCRIPT = """
 <script>
 (function () {
   var LABEL = "我已年满18岁，并且我不在中国大陆";
-  function clickAge() {
-    var nodes = document.querySelectorAll("button, a, input, div, span, p");
-    for (var i = 0; i < nodes.length; i++) {
-      var node = nodes[i];
-      var text = (node.innerText || node.value || node.textContent || "").replace(/\s+/g, "");
-      if (text.indexOf(LABEL.replace(/\s+/g, "")) !== -1) {
-        node.click();
+  function go() {
+    var links = document.querySelectorAll("a[href]");
+    for (var i = 0; i < links.length; i++) {
+      var link = links[i];
+      var text = (link.textContent || "").replace(/\s+/g, "");
+      if (text.indexOf(LABEL) !== -1) {
+        location.href = link.href;
         return true;
       }
     }
     return false;
   }
-  var tries = 0;
-  var timer = setInterval(function () {
-    tries += 1;
-    if (clickAge() || tries > 20) clearInterval(timer);
-  }, 300);
+  if (!go()) {
+    var tries = 0;
+    var timer = setInterval(function () {
+      tries += 1;
+      if (go() || tries > 20) clearInterval(timer);
+    }, 250);
+  }
 })();
 </script>
 """
@@ -4079,6 +4099,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.headers.get("Accept", "*/*"),
                 site,
             )
+            matched_site = site_for_domain(site)
+            if (
+                matched_site
+                and matched_site.get("id") == "91porn"
+                and looks_like_html(content_type, body)
+            ):
+                gate_html = decode_body(body, content_type)
+                gate_url = age_gate_target(gate_html, final_url)
+                if gate_url and gate_url.rstrip("/") != final_url.rstrip("/"):
+                    status, body, content_type, final_url = fetch_upstream(
+                        gate_url,
+                        self.headers.get("Accept", "*/*"),
+                        site,
+                    )
         except FetchError as exc:
             self.send_bytes(
                 502,
