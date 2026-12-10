@@ -583,9 +583,9 @@ def prepare_html(text: str, base: str, origin: str, token: str, site: str) -> st
     return text
 
 
-AGE_GATE_LABEL = "我已年满18岁"
+AGE_GATE_LABELS = ("我已年满18岁", "Yes, I am at least 18 years old", "18 years old")
 _AGE_GATE_HREF_RE = re.compile(
-    r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>.*?我已年满18岁.*?</a>',
+    r'<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
     re.I | re.S,
 )
 
@@ -593,10 +593,12 @@ _AGE_GATE_HREF_RE = re.compile(
 def age_gate_target(html_text: str, base_url: str) -> str:
     """Link the 91porn confirmation points at. Falls back to /index.php."""
     source = html_text or ""
-    if "我已年满18岁" not in source:
+    if not any(label in source for label in AGE_GATE_LABELS):
         return ""
-    match = _AGE_GATE_HREF_RE.search(source)
-    if match:
+    for match in _AGE_GATE_HREF_RE.finditer(source):
+        inner = re.sub(r"<[^>]+>", "", match.group(2))
+        if not any(label in inner for label in AGE_GATE_LABELS):
+            continue
         href = html.unescape(match.group(1)).strip()
         if href and not href.lower().startswith(("javascript:", "#")):
             return urljoin(base_url, href)
@@ -606,17 +608,20 @@ def age_gate_target(html_text: str, base_url: str) -> str:
 AGE_GATE_SCRIPT = """
 <script>
 (function () {
-  var LABEL = "我已年满18岁";
+  var LABELS = ["我已年满18岁", "Yes, I am at least 18 years old", "18 years old"];
   function go() {
     var links = document.getElementsByTagName("a");
     for (var i = 0; i < links.length; i++) {
       var link = links[i];
-      var text = (link.innerText || link.textContent || "").replace(/\s+/g, "");
-      if (text.indexOf(LABEL) === -1) continue;
+      var text = (link.innerText || link.textContent || "");
+      var hit = false;
+      for (var j = 0; j < LABELS.length; j++) {
+        if (text.indexOf(LABELS[j]) !== -1) { hit = true; break; }
+      }
+      if (!hit) continue;
       var href = link.getAttribute("href") || link.href;
       if (!href) continue;
-      try { link.click(); } catch (err) {}
-      try { location.replace(href); } catch (err) { location.href = href; }
+      location.replace(href);
       return true;
     }
     return false;
@@ -4225,7 +4230,7 @@ class Handler(BaseHTTPRequestHandler):
                         "sandbox allow-scripts allow-forms allow-popups allow-downloads",
                     )
                 )
-                if matched and matched.get("id") == "91porn" and AGE_GATE_LABEL in (text or ""):
+                if matched and matched.get("id") == "91porn" and any(label in (text or "") for label in AGE_GATE_LABELS):
                     page += AGE_GATE_SCRIPT
                 self.send_bytes(
                     client_status,
