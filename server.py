@@ -574,8 +574,39 @@ def prepare_html(text: str, base: str, origin: str, token: str, site: str) -> st
     base_tag = f'<base href="{html.escape(base, quote=True)}">'
     head = _HEAD_RE.search(text)
     if head:
-        return text[: head.end()] + base_tag + text[head.end() :]
-    return base_tag + text
+        text = text[: head.end()] + base_tag + text[head.end() :]
+    else:
+        text = base_tag + text
+    entry = site_for_domain(site)
+    if entry and entry.get("id") == "91porn":
+        text += AGE_GATE_SCRIPT
+    return text
+
+
+AGE_GATE_SCRIPT = """
+<script>
+(function () {
+  var LABEL = "我已年满18岁，并且我不在中国大陆";
+  function clickAge() {
+    var nodes = document.querySelectorAll("button, a, input, div, span, p");
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      var text = (node.innerText || node.value || node.textContent || "").replace(/\s+/g, "");
+      if (text.indexOf(LABEL.replace(/\s+/g, "")) !== -1) {
+        node.click();
+        return true;
+      }
+    }
+    return false;
+  }
+  var tries = 0;
+  var timer = setInterval(function () {
+    tries += 1;
+    if (clickAge() || tries > 20) clearInterval(timer);
+  }, 300);
+})();
+</script>
+"""
 
 
 _CARD_MARK_RE = re.compile(r'class=["\']thumbnail group["\']', re.I)
