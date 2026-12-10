@@ -8,7 +8,7 @@ Set MISSAV_DOMAIN, JABLE_DOMAIN, SUPJAV_DOMAIN, PORN91_DOMAIN, PO85_DOMAIN, or X
 next to this script). Missav home is {MISSAV_DOMAIN}/dm247/cn and search is
 {MISSAV_DOMAIN}/cn/search/{query}. Jable home is {JABLE_DOMAIN}/ and search is
 {JABLE_DOMAIN}/search/?q={query}. Supjav home is {SUPJAV_DOMAIN}/ and search
-is {SUPJAV_DOMAIN}/?s={query}. 91Porn home is {PORN91_DOMAIN}/ and search is {PORN91_DOMAIN}/search_result.php?search_id={query}&search_type=search_videos. Every upstream GET sends that site's root as
+is {SUPJAV_DOMAIN}/?s={query}. 91Porn home is {PORN91_DOMAIN}/ and search is {PORN91_DOMAIN}/search_result.php?search_id={query}&search_type=search_videos&min_duration=. Every upstream GET sends that site's root as
 Origin and Referer.
 
 Requires: pip install requests
@@ -153,8 +153,9 @@ def build_sites():
             "group": "CHINESE",
             "domain": porn91,
             "home": "/",
-            "search": "/search_result.php?search_id={query}&search_type=search_videos",
+            "search": "/search_result.php?search_id={query}&search_type=search_videos&min_duration=",
             "watch": "/view_video.php?viewkey={slug}",
+            "page_size": 24,
             "enabled": bool(porn91),
         },
         {
@@ -902,7 +903,7 @@ def extract_91porn_cards(text: str, site: str, limit: int) -> list:
     root = (site or "").rstrip("/")
     items = []
     seen = set()
-    parts = re.split(r'<div class="well well-sm videos-text-align\b', text or "", flags=re.I)[1:]
+    parts = re.split(r'<div class="well well-sm\b', text or "", flags=re.I)[1:]
     for part in parts:
         window = part[:8000]
         href_match = re.search(r'href="([^"]*?view_video\.php(?:\?|%3[Ff])[^"]*viewkey(?:=|%3[Dd])[^"&]+)', window, re.I)
@@ -910,7 +911,7 @@ def extract_91porn_cards(text: str, site: str, limit: int) -> list:
             continue
         href = _abs_site_url(html.unescape(href_match.group(1)), root)
         parsed = urlparse(href)
-        key_match = re.search(r"[?&]viewkey=([^&]+)", parsed.query, re.I)
+        key_match = re.search(r"(?:^|[?&])viewkey=([^&]+)", parsed.query, re.I)
         if not key_match:
             continue
         slug = unquote(key_match.group(1)).strip()
@@ -929,6 +930,9 @@ def extract_91porn_cards(text: str, site: str, limit: int) -> list:
         duration_match = re.search(r'<span class="duration">(.*?)</span>', window, re.I | re.S)
         title = _plain_text(title_match.group(1)) if title_match else slug
         meta = _plain_text(duration_match.group(1)) if duration_match else ""
+        vid_match = re.search(r'id="playvthumb_(\d+)"', window, re.I)
+        vid = vid_match.group(1) if vid_match else ""
+        preview = f"https://vthumb.killcovid2021.com/thumb/{vid}.mp4" if vid else ""
         seen.add(slug.lower())
         items.append({
             "href": href.split("#", 1)[0],
@@ -936,10 +940,119 @@ def extract_91porn_cards(text: str, site: str, limit: int) -> list:
             "title": title or slug,
             "slug": slug,
             "meta": meta,
+            "preview": preview,
+            "facts": _91porn_facts(window),
         })
         if len(items) >= limit:
             break
+    remember_91porn_cards(items)
     return items
+
+
+_PORN91_CARD_LOCK = threading.Lock()
+_PORN91_CARDS = {}
+_PORN91_CARD_ORDER = []
+_PORN91_INFO_RE = re.compile(
+    r'<span class="info">\s*(Added|From|Views|Favorites|Comments|添加时间|作者|查看|收藏|留言)\s*:\s*</span>\s*([^<]+)',
+    re.I,
+)
+_PORN91_HIDDEN = {"login to view", "登录可见", "登錄可見", "登录后可见", "登錄後可見"}
+
+
+def _91porn_facts(window: str) -> list:
+    facts = []
+    seen = set()
+    for match in _PORN91_INFO_RE.finditer(window or ""):
+        label = _plain_text(match.group(1)).rstrip(":：")
+        value = _plain_text(match.group(2))
+        if not label or not value or value.casefold() in _PORN91_HIDDEN or label.casefold() in seen:
+            continue
+        seen.add(label.casefold())
+        facts.append({"label": label, "items": [{"text": value}]})
+    return facts
+
+
+def remember_91porn_cards(items):
+    with _PORN91_CARD_LOCK:
+        for item in items or []:
+            slug = (item.get("slug") or "").strip()
+            if not slug:
+                continue
+            if slug in _PORN91_CARDS:
+                try:
+                    _PORN91_CARD_ORDER.remove(slug)
+                except ValueError:
+                    pass
+            _PORN91_CARDS[slug] = item
+            _PORN91_CARD_ORDER.append(slug)
+        while len(_PORN91_CARD_ORDER) > 400:
+            _PORN91_CARDS.pop(_PORN91_CARD_ORDER.pop(0), None)
+
+
+def porn91_card(slug: str):
+    with _PORN91_CARD_LOCK:
+        item = _PORN91_CARDS.get((slug or "").strip())
+        return dict(item) if item else None
+
+
+def porn91_related(slug: str, limit: int = 12) -> list:
+    current = (slug or "").strip().lower()
+    with _PORN91_CARD_LOCK:
+        ordered = [key for key in reversed(_PORN91_CARD_ORDER) if key.lower() != current]
+        return [dict(_PORN91_CARDS[key]) for key in ordered[:limit] if key in _PORN91_CARDS]
+
+
+def _is_91porn_watch(url: str) -> bool:
+    parsed = urlparse(url or "")
+    host = (parsed.hostname or "").lower()
+    if not host.endswith("91porn.com"):
+        return False
+    return "view_video.php" in (parsed.path or "").lower()
+
+
+def build_91porn_watch_page(slug: str, text: str, challenged: bool, site: str, origin: str, token: str) -> str:
+    """Details page for one 91porn video. Listing data is used when the watch URL is blocked."""
+    cached = porn91_card(slug) or {}
+    source = "" if challenged else (text or "")
+    if not cached and not source:
+        return ""
+    title = cached.get("title") or slug
+    image = cached.get("img") or ""
+    facts = list(cached.get("facts") or [])
+    preview = cached.get("preview") or ""
+    playlist = ""
+    related = []
+    if source:
+        title = page_title(source, title)
+        image = page_image(source) or image
+        playlist = find_m3u8(source)
+        parsed = _91porn_facts(source.split('class="well well-sm', 1)[0])
+        if parsed:
+            facts = parsed
+        related = [
+            item for item in extract_91porn_cards(source, site, 16)
+            if (item.get("slug") or "").lower() != (slug or "").lower()
+        ]
+        if not preview:
+            vid = re.search(r'id="playvthumb_(\d+)"', source, re.I)
+            if vid:
+                preview = f"https://vthumb.killcovid2021.com/thumb/{vid.group(1)}.mp4"
+    if not related:
+        related = porn91_related(slug, 12)
+    return render_video_page(
+        slug,
+        title,
+        image,
+        bool(playlist),
+        "91porn",
+        origin,
+        token,
+        site,
+        facts,
+        [],
+        related,
+        preview,
+    )
 
 
 def _plain_text(fragment: str) -> str:
@@ -951,9 +1064,13 @@ def _abs_site_url(href: str, site: str) -> str:
     root = (site or "").rstrip("/")
     if href.startswith("//"):
         return "https:" + href
+    if href.lower().startswith(("http://", "https://")):
+        return href
+    if href.startswith(("javascript:", "mailto:", "#")):
+        return href
     if href.startswith("/"):
         return root + href
-    return href
+    return root + "/" + href.lstrip("./")
 
 
 _JABLE_IMG_RE = re.compile(
@@ -1288,7 +1405,7 @@ _M3U8_RE = re.compile(r"https?://[^\\'\"\s>]+\.m3u8[^\\'\"\s>]*", re.I)
 def video_slug(url: str) -> str:
     """Slug from /cn/{title}, /videos/{slug}/, /{id}.html, or view_video.php?viewkey=."""
     parsed = urlparse(url)
-    key_match = re.search(r"[?&]viewkey=([^&]+)", parsed.query or "", re.I)
+    key_match = re.search(r"(?:^|[?&])viewkey=([^&]+)", parsed.query or "", re.I)
     if key_match and "view_video.php" in (parsed.path or "").lower():
         slug = unquote(key_match.group(1)).strip()
         return slug if slug else ""
@@ -2351,6 +2468,7 @@ def render_video_page(
     facts=None,
     side=None,
     bottom=None,
+    player_url: str = "",
 ) -> str:
     poster = ""
     cover = ""
@@ -2358,7 +2476,13 @@ def render_video_page(
         src = to_proxy(image, image, viewer_origin, token, site)
         poster = f' poster="{html.escape(src, quote=True)}"'
         cover = f'<img alt="" src="{html.escape(src, quote=True)}">'
-    if site_id in ("jable", "supjav"):
+    if site_id == "91porn" and player_url:
+        src = to_proxy(player_url, player_url, viewer_origin, token, site)
+        player = (
+            f'<div class="player"><video controls playsinline preload="metadata" '
+            f'src="{html.escape(src, quote=True)}"{poster}></video></div>'
+        )
+    elif site_id in ("jable", "supjav", "91porn"):
         player = f'<div class="player">{cover}</div>'
     else:
         preview_url = f"https://d.surrit.com/{quote(slug, safe='-_.')}/preview.mp4"
@@ -2397,6 +2521,8 @@ def render_video_page(
         )
     elif ready:
         action = '<p class="ready">Download ready</p><p id="job">This tab cannot start a download.</p>'
+    elif site_id == "91porn":
+        action = '<p id="job"></p>'
     else:
         action = '<p class="missing">No playlist link on this page</p><p id="job"></p>'
     side_html = ""
@@ -2970,6 +3096,8 @@ def fetch_upstream(url: str, accept: str, site: str):
             status, body, content_type, final_url = curled
             print(f"upstream {status} {urlparse(final_url).hostname} origin={site}")
             return status, body, content_type, final_url
+        if _is_91porn_watch(current):
+            raise FetchError("The video page was blocked")
     for _ in range(10):
         assert_public_url(current)
         parts = urlparse(current)
@@ -4141,6 +4269,24 @@ class Handler(BaseHTTPRequestHandler):
                         site,
                     )
         except FetchError as exc:
+            watch_slug = video_slug(target) if _is_91porn_watch(target) else ""
+            page = build_91porn_watch_page(watch_slug, "", True, site, origin, TOKEN) if watch_slug else ""
+            if page:
+                self.send_bytes(
+                    200,
+                    page.encode("utf-8"),
+                    "text/html; charset=utf-8",
+                    [
+                        ("X-Upstream-Status", "0"),
+                        ("X-Body-Kind", "video"),
+                        ("Referrer-Policy", "no-referrer"),
+                        (
+                            "Content-Security-Policy",
+                            "sandbox allow-scripts allow-forms allow-popups allow-downloads",
+                        ),
+                    ],
+                )
+                return
             self.send_bytes(
                 502,
                 error_page(str(exc)),
@@ -4168,6 +4314,25 @@ class Handler(BaseHTTPRequestHandler):
             if matched and matched.get("id") == "91porn":
                 text = strip_91porn_chrome(text)
             slug = video_slug(final_url)
+            if matched and matched.get("id") == "91porn" and slug:
+                challenged = is_cloudflare_challenge(status, {}, body) or status >= 400
+                page = build_91porn_watch_page(slug, text, challenged, site, origin, TOKEN)
+                if page:
+                    headers = [(key, value) for key, value in headers if key != "X-Body-Kind"]
+                    headers.append(("X-Body-Kind", "video"))
+                    headers.append(
+                        (
+                            "Content-Security-Policy",
+                            "sandbox allow-scripts allow-forms allow-popups allow-downloads",
+                        )
+                    )
+                    self.send_bytes(
+                        client_status,
+                        page.encode("utf-8"),
+                        "text/html; charset=utf-8",
+                        headers,
+                    )
+                    return
             playlist = find_m3u8(text) if slug else ""
             if slug and not playlist and matched and matched.get("id") == "supjav":
                 playlist = supjav_playlist(text, site)
