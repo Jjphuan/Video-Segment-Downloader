@@ -40,6 +40,7 @@ FAVICON_PATH = Path(__file__).with_name("static") / "favicon.svg"
 ENV_PATH = Path(__file__).with_name(".env")
 DOWNLOAD_DIR = Path(__file__).with_name("downloads")
 X_SESSION_PATH = Path(__file__).with_name("x_session.json")
+PORN91_SESSION_PATH = Path(__file__).with_name("porn91_session.json")
 HLS_SCRIPT = Path(__file__).with_name("download_hls.py")
 SAVE_DIR = DOWNLOAD_DIR
 SAVE_LOCK = threading.Lock()
@@ -103,14 +104,10 @@ def build_sites():
     missav = root_domain(os.environ.get("MISSAV_DOMAIN", "https://missav.live"))
     jable = root_domain(os.environ.get("JABLE_DOMAIN", "https://jable.tv"))
     supjav = root_domain(os.environ.get("SUPJAV_DOMAIN", "https://supjav.com/zh"))
-    porn91 = root_domain(os.environ.get("PORN91_DOMAIN", "https://91porn.com"))
-    po85 = root_domain(os.environ.get("PO85_DOMAIN", "https://www.85po.com"))
-    xchina = root_domain(os.environ.get("XCHINA_DOMAIN", "https://xchina.tube"))
     sexkbj = root_domain(os.environ.get("SEXKBJ_DOMAIN", "https://sexkbj.com"))
     sexbjcam = root_domain(os.environ.get("SEXBJCAM_DOMAIN", "https://sexbjcam.com"))
     koreanbj = root_domain(os.environ.get("KOREANBJ_DOMAIN", "https://ww1.koreanbj.club"))
     koreanpornmovie = root_domain(os.environ.get("KOREANPORNMOVIE_DOMAIN", "https://koreanpornmovie.com"))
-    hanimetv = root_domain(os.environ.get("HANIMETV_DOMAIN", "https://hanime.tv"))
     hanime1 = root_domain(os.environ.get("HANIME1_DOMAIN", "https://hanime1.me"))
     return [
         {
@@ -146,37 +143,6 @@ def build_sites():
             "page_style": "wordpress",
             "page_size": 24,
             "enabled": bool(supjav),
-        },
-        {
-            "id": "91porn",
-            "name": "91PORN",
-            "group": "CHINESE",
-            "domain": porn91,
-            "home": "/",
-            "search": "/search_result.php?search_id={query}&search_type=search_videos&min_duration=",
-            "watch": "/view_video.php?viewkey={slug}",
-            "page_size": 24,
-            "enabled": bool(porn91),
-        },
-        {
-            "id": "85po",
-            "name": "85PO",
-            "group": "CHINESE",
-            "domain": po85,
-            "home": "/",
-            "search": "/search/{query}/",
-            "watch": "/v/{slug}/",
-            "enabled": bool(po85),
-        },
-        {
-            "id": "xchina",
-            "name": "XCHINA/CNPORN",
-            "group": "CHINESE",
-            "domain": xchina,
-            "home": "/",
-            "search": "/search?q={query}",
-            "watch": "/video/{slug}",
-            "enabled": bool(xchina),
         },
         {
             "id": "sexkbj",
@@ -222,21 +188,10 @@ def build_sites():
             "enabled": bool(koreanpornmovie),
         },
         {
-            "id": "hanimetv",
-            "name": "Hanime.tv",
-            "group": "HENTAI",
-            "domain": hanimetv,
-            "home": "/",
-            "search": "/search?q={query}",
-            "watch": "/videos/hentai/{slug}",
-            "enabled": bool(hanimetv),
-        },
-        {
             "id": "hanime1",
-            "name": "Hanime1.me",
-            "group": "HENTAI",
+            "name": "HANIME",
             "domain": hanime1,
-            "home": "/",
+            "home": "/search?genre=%E8%A3%8F%E7%95%AA",
             "search": "/search?query={query}",
             "watch": "/watch?v={slug}",
             "enabled": bool(hanime1),
@@ -449,6 +404,26 @@ def clean_site_origin(value: str, fallback_url: str) -> str:
         origin = root_origin(value)
     assert_public_url(origin + "/")
     return origin
+
+
+def _looks_like_media(url: str) -> bool:
+    path = urlparse(url or "").path.lower()
+    return path.endswith((".mp4", ".m3u8", ".m3u", ".ts", ".m4s", ".aac", ".webm", ".key", ".mpd"))
+
+
+def rewrite_m3u8(text: str, base: str, origin: str, token: str, site: str) -> str:
+    def repl_uri(match):
+        return 'URI="' + to_proxy(match.group(1), base, origin, token, site) + '"'
+
+    text = re.sub(r'URI="([^"]+)"', repl_uri, text or "")
+    lines = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            lines.append(to_proxy(stripped, base, origin, token, site))
+        else:
+            lines.append(line)
+    return "\n".join(lines)
 
 
 def to_proxy(raw: str, base: str, origin: str, token: str, site: str) -> str:
@@ -1002,12 +977,444 @@ def porn91_related(slug: str, limit: int = 12) -> list:
         return [dict(_PORN91_CARDS[key]) for key in ordered[:limit] if key in _PORN91_CARDS]
 
 
+def _porn91_host(host: str) -> bool:
+    host = (host or "").lower().lstrip(".")
+    if not host:
+        return False
+    names = {"91porn.com", "91porna.com"}
+    site = site_by_id("91porn")
+    configured = (urlparse((site or {}).get("domain") or "").hostname or "").lower()
+    if configured:
+        names.add(configured)
+    return any(host == name or host.endswith("." + name) for name in names)
+
+
 def _is_91porn_watch(url: str) -> bool:
     parsed = urlparse(url or "")
-    host = (parsed.hostname or "").lower()
-    if not host.endswith("91porn.com"):
+    if not _porn91_host(parsed.hostname or ""):
         return False
     return "view_video.php" in (parsed.path or "").lower()
+
+
+def _host_is_91porn(url: str) -> bool:
+    return _porn91_host(urlparse(url or "").hostname or "")
+
+
+_PORN91_SESSION_LOCK = threading.Lock()
+_LOGIN_ERROR_MARKS = (
+    "验证码",
+    "驗證碼",
+    "密码错误",
+    "密碼錯誤",
+    "用户名或密码",
+    "用戶名或密碼",
+    "登录失败",
+    "登錄失敗",
+    "帐号不存在",
+    "账号不存在",
+    "incorrect password",
+    "invalid password",
+)
+_CAPTCHA_NAMES = {"captcha", "validate", "validatecode", "verify", "vercode", "seccode", "safecode"}
+_MEDIA_URL_RE = re.compile(r"https?://[^'\"\s>]+\.(?:mp4|m3u8|m3u)(?:\?[^'\"\s>]*)?", re.I)
+
+
+def load_porn91_session() -> dict:
+    with _PORN91_SESSION_LOCK:
+        if not PORN91_SESSION_PATH.is_file():
+            return {}
+        try:
+            data = json.loads(PORN91_SESSION_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+
+def save_porn91_session(data: dict) -> None:
+    with _PORN91_SESSION_LOCK:
+        tmp = PORN91_SESSION_PATH.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(PORN91_SESSION_PATH)
+
+
+def porn91_logged_in() -> bool:
+    data = load_porn91_session()
+    cookies = data.get("cookies")
+    return bool(data.get("ok") and isinstance(cookies, dict) and cookies)
+
+
+def porn91_cookie_header() -> str:
+    cookies = load_porn91_session().get("cookies") or {}
+    if not isinstance(cookies, dict):
+        return ""
+    parts = []
+    for name, value in cookies.items():
+        name = str(name or "").strip()
+        value = str(value or "")
+        if not name or any(ch in name + value for ch in "\r\n;"):
+            continue
+        parts.append(f"{name}={value}")
+    return "; ".join(parts)
+
+
+def merge_porn91_cookies(updates: dict) -> None:
+    if not updates:
+        return
+    data = load_porn91_session()
+    cookies = dict(data.get("cookies") or {})
+    for name, value in updates.items():
+        name = str(name or "").strip()
+        if not name or value is None or any(ch in name for ch in "\r\n;="):
+            continue
+        cookies[name] = str(value)
+    data["cookies"] = cookies
+    save_porn91_session(data)
+
+
+def _set_cookie_pairs(header_text: str) -> dict:
+    found = {}
+    for line in (header_text or "").splitlines():
+        if not line.lower().startswith("set-cookie:"):
+            continue
+        pair = line.split(":", 1)[1].strip().split(";", 1)[0]
+        if "=" not in pair:
+            continue
+        name, value = pair.split("=", 1)
+        name = name.strip()
+        if name:
+            found[name] = value.strip()
+    return found
+
+
+def _keep_91_session(session) -> None:
+    found = {}
+    for cookie in session.cookies:
+        domain = (cookie.domain or "").lstrip(".").lower()
+        if _porn91_host(domain):
+            found[cookie.name] = cookie.value
+    merge_porn91_cookies(found)
+
+
+def _cookie_for_url(url: str) -> str:
+    if not _host_is_91porn(url):
+        return ""
+    return porn91_cookie_header()
+
+
+def porn91_next_path(value: str) -> str:
+    """Local viewer path to open after login. Drops anything off this machine."""
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    if parsed.scheme or parsed.netloc:
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme not in ("http", "https") or host not in {"127.0.0.1", "localhost", "::1"}:
+            return ""
+    if (parsed.path or "") not in ("/proxy", "/api/open"):
+        return ""
+    location = parsed.path
+    if parsed.query:
+        location += "?" + parsed.query
+    return location
+
+
+def porn91_login_form(next_url: str, logged_in: bool, message: str = "") -> str:
+    note = message or (
+        "The saved session did not unlock this video. Log in again to refresh it."
+        if logged_in
+        else "Log in to load the full video. A successful login is saved on this computer and reused next time."
+    )
+    nxt = porn91_next_path(next_url)
+    return (
+        '<form class="login" method="post" action="/api/91porn/login">'
+        f"<p>{html.escape(note)}</p>"
+        f'<input type="hidden" name="next" value="{html.escape(nxt, quote=True)}">'
+        '<label>Username<input name="username" autocomplete="username" required></label>'
+        '<label>Password<input name="password" type="password" autocomplete="current-password" required></label>'
+        "<button type=\"submit\">Log in</button>"
+        "</form>"
+    )
+
+
+def porn91_login_page(next_url: str, message: str) -> str:
+    form = porn91_login_form(next_url, porn91_logged_in(), message)
+    return f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Log in</title><style>
+body {{ margin: 0; background: #0c0e13; color: #e7edf6; font: 14px/1.4 "Segoe UI", sans-serif; }}
+main {{ max-width: 420px; margin: 48px auto; padding: 0 16px; }}
+h1 {{ font-size: 18px; }}
+form.login {{ display: grid; gap: 8px; padding: 16px; border: 1px solid #2a3140; border-radius: 12px; background: #141820; }}
+form.login p {{ margin: 0 0 4px; color: #e6c07b; }}
+form.login label {{ display: grid; gap: 4px; color: #8b95a8; font-size: 12px; }}
+form.login input {{ height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid #2a3140; background: #0d1118; color: #e7edf6; font: inherit; }}
+form.login button {{ height: 36px; border: 0; border-radius: 8px; background: #4c7dff; color: #fff; font: inherit; font-weight: 700; cursor: pointer; }}
+</style></head><body><main><h1>Log in</h1>{form}</main></body></html>"""
+
+
+def _maybe_decode_blob(raw: str) -> str:
+    raw = html.unescape(raw or "")
+    if "\\x" in raw or "\\u" in raw:
+        try:
+            raw = raw.encode("utf-8").decode("unicode_escape")
+        except UnicodeError:
+            pass
+    text = unquote(raw)
+    if "<" in text or "http" in text.lower():
+        return text
+    try:
+        import base64
+        pad = raw + "=" * (-len(raw) % 4)
+        decoded = base64.b64decode(pad).decode("utf-8", "replace")
+    except (ValueError, UnicodeError):
+        return text
+    decoded = unquote(decoded)
+    if "http" in decoded.lower() or "<" in decoded:
+        return decoded
+    return text
+
+
+def porn91_media_url(text: str) -> str:
+    """Full file on a watch page. Thumb previews are not the movie."""
+    blobs = [text or ""]
+    for match in re.finditer(r"strencode2\(\s*(['\"])(.*?)\1\s*\)", text or "", flags=re.I | re.S):
+        blobs.append(_maybe_decode_blob(match.group(2)))
+    for match in re.finditer(r"strencode\(\s*(['\"])(.*?)\1\s*\)", text or "", flags=re.I | re.S):
+        blobs.append(_maybe_decode_blob(match.group(2)))
+    joined = "\n".join(blobs)
+    playlist = find_m3u8(joined)
+    if playlist and not _is_thumb_media(playlist):
+        return playlist
+    candidates = []
+
+    def add(url: str) -> None:
+        url = html.unescape((url or "").replace("\\/", "/")).strip()
+        if not url.lower().startswith("http") or _is_thumb_media(url):
+            return
+        low = url.lower().split("#", 1)[0]
+        if ".mp4" not in low and ".m3u8" not in low and ".m3u" not in low:
+            return
+        if url not in candidates:
+            candidates.append(url)
+
+    for blob in blobs:
+        for match in re.finditer(r"<source\b[^>]*\bsrc\s*=\s*(['\"])(.*?)\1", blob, flags=re.I | re.S):
+            add(match.group(2))
+        for match in re.finditer(r"(?:file|src|video_url)\s*[:=]\s*(['\"])(https?://.*?)\1", blob, flags=re.I):
+            add(match.group(2))
+        for match in _MEDIA_URL_RE.finditer(blob):
+            add(match.group(0))
+    full = [url for url in candidates if "preview" not in url.lower()]
+    pool = full or candidates
+    return pool[0] if pool else ""
+
+
+def _is_thumb_media(url: str) -> bool:
+    low = (url or "").lower()
+    return "vthumb." in low or "/thumb/" in low
+
+
+def _login_fields(page: str):
+    forms = re.findall(r"<form\b[^>]*>.*?</form>", page or "", flags=re.I | re.S)
+    chosen = ""
+    for form in forms:
+        if re.search(r"type\s*=\s*['\"]password['\"]", form, flags=re.I):
+            chosen = form
+            break
+    if not chosen:
+        return "", {}, ""
+    action_match = re.search(r"\baction\s*=\s*['\"]([^'\"]*)['\"]", chosen, flags=re.I)
+    action = html.unescape(action_match.group(1)) if action_match else "/login.php"
+    fields = {}
+    captcha = ""
+    tags = re.findall(r"<input\b[^>]*>", chosen, flags=re.I)
+    tags += re.findall(r"<button\b[^>]*>", chosen, flags=re.I)
+    for tag in tags:
+        name_match = re.search(r"\bname\s*=\s*['\"]([^'\"]+)['\"]", tag, flags=re.I)
+        if not name_match:
+            continue
+        name = html.unescape(name_match.group(1))
+        type_match = re.search(r"\btype\s*=\s*['\"]([^'\"]+)['\"]", tag, flags=re.I)
+        kind = type_match.group(1).lower() if type_match else "text"
+        value_match = re.search(r"\bvalue\s*=\s*['\"]([^'\"]*)['\"]", tag, flags=re.I)
+        value = html.unescape(value_match.group(1)) if value_match else ""
+        if kind in ("submit", "button", "image", "reset"):
+            if kind == "submit" and name not in fields:
+                fields[name] = value or "登录"
+            continue
+        if name.lower() in _CAPTCHA_NAMES and not value:
+            captcha = "This login form asks for a verification code."
+        fields[name] = value
+    return action, fields, captcha
+
+
+def _read_cookie_jar(path: str) -> dict:
+    cookies = {}
+    try:
+        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return cookies
+    for line in lines:
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 7 and parts[5]:
+            cookies[parts[5]] = parts[6]
+    return cookies
+
+
+def _curl_exchange(url: str, site: str, jar_path: str, data=None):
+    curl = shutil.which("curl") or shutil.which("curl.exe")
+    if not curl:
+        return None
+    host = urlparse(url).hostname or ""
+    header_path = tempfile.NamedTemporaryFile(delete=False)
+    body_path = tempfile.NamedTemporaryFile(delete=False)
+    header_path.close()
+    body_path.close()
+    command = [
+        curl,
+        "-s",
+        "-L",
+        "--ipv4",
+        "--max-redirs",
+        "8",
+        "--max-time",
+        "40",
+        "--connect-timeout",
+        "8",
+        "-A",
+        UA,
+        "-H",
+        "Accept: text/html,application/xhtml+xml",
+        "-H",
+        "Accept-Language: zh-CN,zh;q=0.9,en;q=0.8",
+        "-c",
+        jar_path,
+        "-b",
+        jar_path,
+        "-D",
+        header_path.name,
+        "-o",
+        body_path.name,
+        "-w",
+        "%{url_effective}\n%{http_code}",
+    ]
+    for ip in dns_pins(host):
+        command.extend(["--resolve", f"{host}:443:{ip}", "--resolve", f"{host}:80:{ip}"])
+    if data is not None:
+        command.extend([
+            "-H",
+            f"Origin: {site}",
+            "-H",
+            f"Referer: {site.rstrip('/')}/login.php",
+            "-H",
+            "Content-Type: application/x-www-form-urlencoded",
+            "--data",
+            urlencode({str(key): str(value) for key, value in data.items()}),
+        ])
+    command.append(url)
+    try:
+        completed = subprocess.run(command, capture_output=True, timeout=50, check=False)
+        body = Path(body_path.name).read_bytes()
+        header_text = Path(header_path.name).read_text(encoding="utf-8", errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        for path in (header_path.name, body_path.name):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    if completed.returncode != 0:
+        return None
+    lines = [line.strip() for line in completed.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
+    if len(lines) < 2 or not lines[-1].isdigit():
+        return None
+    return int(lines[-1]), body.decode("utf-8", "replace"), lines[-2], header_text
+
+
+def _login_success(text: str, cookies: dict) -> bool:
+    for name, value in (cookies or {}).items():
+        if str(name).lower() in {"username", "91username", "userid", "user_id"} and str(value or "").strip():
+            return True
+    raw = text or ""
+    low = raw.lower()
+    return "logout.php" in low or "action=logout" in low or "退出" in raw or "登出" in raw
+
+
+def _login_failure_message(text: str) -> str:
+    raw = text or ""
+    low = raw.lower()
+    if "验证码" in raw or "驗證碼" in raw or "captcha" in low:
+        return "The site asked for a verification code."
+    for mark in _LOGIN_ERROR_MARKS:
+        if mark.lower() in low or mark in raw:
+            return "The username or password was not accepted."
+    if "just a moment" in low or "challenge-platform" in low:
+        return "The site blocked the login request."
+    return "Login did not succeed."
+
+
+def porn91_login(username: str, password: str):
+    site = site_by_id("91porn")
+    root = ((site or {}).get("domain") or "").rstrip("/")
+    if not root:
+        return False, "91PORN is not set up."
+    username = (username or "").strip()
+    if not username or password is None or password == "":
+        return False, "Enter a username and password."
+    if len(username) > 80 or len(password) > 200:
+        return False, "That login is too long."
+    host = urlparse(root).hostname or "91porn.com"
+    jar = tempfile.NamedTemporaryFile(delete=False)
+    jar.close()
+    jar_path = jar.name
+    try:
+        Path(jar_path).write_text(
+            "# Netscape HTTP Cookie File\n"
+            f".{host}\tTRUE\t/\tFALSE\t0\tlanguage\tcn_CN\n",
+            encoding="utf-8",
+        )
+        opened = _curl_exchange(root + "/login.php", root, jar_path)
+        if not opened:
+            return False, "Could not open the login page."
+        _status, text, final_url, _headers = opened
+        action, fields, captcha = _login_fields(text)
+        if captcha:
+            return False, captcha
+        if not action:
+            if "just a moment" in text.lower():
+                return False, "The site blocked the login request."
+            action = "/login.php"
+            fields = {"action": "login"}
+        for key in list(fields):
+            lowered = key.lower()
+            if lowered in {"username", "user", "email", "userid"}:
+                fields[key] = username
+            elif lowered in {"password", "pass", "pwd"}:
+                fields[key] = password
+        if not any(key.lower() in {"username", "user", "email"} for key in fields):
+            fields["username"] = username
+        if not any(key.lower() in {"password", "pass", "pwd"} for key in fields):
+            fields["password"] = password
+        if not any(key.lower() == "action" for key in fields):
+            fields["action"] = "login"
+        posted = _curl_exchange(urljoin(final_url or (root + "/login.php"), action), root, jar_path, fields)
+        if not posted:
+            return False, "The login request failed."
+        _status, text, _final, header_text = posted
+        cookies = _read_cookie_jar(jar_path)
+        cookies.update(_set_cookie_pairs(header_text))
+        if _login_success(text, cookies):
+            save_porn91_session({"ok": True, "username": username, "cookies": cookies})
+            return True, ""
+        return False, _login_failure_message(text)
+    finally:
+        try:
+            os.remove(jar_path)
+        except OSError:
+            pass
 
 
 def build_91porn_watch_page(slug: str, text: str, challenged: bool, site: str, origin: str, token: str) -> str:
@@ -1039,11 +1446,14 @@ def build_91porn_watch_page(slug: str, text: str, challenged: bool, site: str, o
                 preview = f"https://vthumb.killcovid2021.com/thumb/{vid.group(1)}.mp4"
     if not related:
         related = porn91_related(slug, 12)
+    media = porn91_media_url(source) if source else ""
+    if not media and playlist and not _is_thumb_media(playlist):
+        media = playlist
     return render_video_page(
         slug,
         title,
         image,
-        bool(playlist),
+        bool(media),
         "91porn",
         origin,
         token,
@@ -1051,7 +1461,7 @@ def build_91porn_watch_page(slug: str, text: str, challenged: bool, site: str, o
         facts,
         [],
         related,
-        preview,
+        media or preview,
     )
 
 
@@ -2469,6 +2879,7 @@ def render_video_page(
     side=None,
     bottom=None,
     player_url: str = "",
+    notice: str = "",
 ) -> str:
     poster = ""
     cover = ""
@@ -2563,6 +2974,15 @@ document.querySelectorAll("a[data-preview]").forEach((link) => {
   });
 });
 </script>"""
+    hls = ""
+    if player_url and ".m3u8" in player_url.lower():
+        hls = (
+            '<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>'
+            "<script>(function(){var video=document.querySelector('.player video');"
+            "if(!video||!window.Hls||!Hls.isSupported())return;"
+            "var src=video.getAttribute('src');if(!src)return;video.removeAttribute('src');"
+            "var player=new Hls();player.loadSource(src);player.attachMedia(video);})();</script>"
+        )
     return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><style>
 body {{ margin: 0; background: #0c0e13; color: #e7edf6; font: 14px/1.4 "Segoe UI", sans-serif; }}
@@ -2624,6 +3044,20 @@ button.drive.here, button.crumb.here {{ border-color: #6b93ff; color: #d6e2ff; }
 .v {{ min-width: 0; line-height: 1.45; }}
 .v a {{ color: #8eb0ff; text-decoration: none; }}
 .v a:hover {{ text-decoration: underline; }}
+form.login {{
+  display: grid; gap: 8px; max-width: 360px; margin: 8px 0 12px; padding: 12px;
+  border: 1px solid #2a3140; border-radius: 12px; background: #141820;
+}}
+form.login p {{ margin: 0 0 4px; color: #e6c07b; }}
+form.login label {{ display: grid; gap: 4px; color: #8b95a8; font-size: 12px; }}
+form.login input {{
+  height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid #2a3140;
+  background: #0d1118; color: #e7edf6; font: inherit;
+}}
+form.login button {{
+  height: 36px; border: 0; border-radius: 8px; background: #4c7dff; color: #fff;
+  font: inherit; font-weight: 700; cursor: pointer;
+}}
 .related {{ margin-top: 22px; }}
 ol {{ list-style: none; margin: 0; padding: 0; }}
 ol a {{ min-width: 0; text-decoration: none; color: inherit; }}
@@ -2661,6 +3095,7 @@ ol.bottom a {{ display: flex; flex-direction: column; gap: 6px; }}
 <p class="navline"><a href="{home_href}">Home</a><button type="button" id="back" class="text" data-home="{home_href}">Back</button></p>
 {player}
 <h1>{heading}</h1>
+{notice}
 {action}
 {render_video_facts(facts or [], viewer_origin, token, site)}
 </div>
@@ -2818,6 +3253,7 @@ if (button && job) {{
   refresh();
 }}
 </script>
+{hls}
 </body></html>"""
 
 
@@ -2891,12 +3327,12 @@ def read_limited(resp) -> bytes:
 
 
 def is_cloudflare_challenge(status: int, headers, body: bytes) -> bool:
-    if status != 403:
+    if status not in (403, 503):
         return False
     if (headers.get("Cf-Mitigated") or "").lower() == "challenge":
         return True
-    sample = body[:2000].lower()
-    return b"just a moment" in sample or b"challenge-platform" in sample
+    sample = body[:12000].lower()
+    return b"just a moment" in sample or b"challenge-platform" in sample or b"cf-mitigated" in sample
 
 
 def system_a_records(host: str):
@@ -3007,6 +3443,9 @@ def fetch_with_curl(url: str, accept: str, site: str, document: bool = False, pi
         "-H",
         "Accept-Language: zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7",
     ]
+    cookie = _cookie_for_url(url)
+    if cookie:
+        command.extend(["-H", f"Cookie: {cookie}"])
     for ip in pins or []:
         try:
             parsed = ipaddress.ip_address(ip)
@@ -3069,13 +3508,85 @@ def fetch_with_curl(url: str, accept: str, site: str, document: bool = False, pi
         break
     if is_cloudflare_challenge(status, {}, raw):
         return None
+    if _host_is_91porn(final_url):
+        merge_porn91_cookies(_set_cookie_pairs(header_text))
     return status, raw, content_type, final_url
+
+
+def fetch_with_impersonate(url: str, accept: str, site: str, pins=None):
+    """Browser-fingerprint fetch. Plain curl is challenged by this host."""
+    try:
+        from curl_cffi import CurlOpt
+        from curl_cffi import requests as browser_requests
+    except ImportError:
+        return None
+    assert_public_url(url)
+    host = urlparse(url).hostname or ""
+    headers = {
+        "Accept": accept or "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+    cookie = _cookie_for_url(url)
+    if cookie:
+        headers["Cookie"] = cookie
+        headers["Referer"] = site.rstrip("/") + "/"
+    options = {}
+    resolved = []
+    for ip in pins or []:
+        try:
+            parsed = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if parsed.version == 4 and not blocked_ip(parsed):
+            resolved.append(f"{host}:443:{ip}")
+    if resolved:
+        options[CurlOpt.RESOLVE] = resolved
+
+    def attempt(extra):
+        try:
+            resp = browser_requests.get(
+                url,
+                headers=headers,
+                impersonate="chrome",
+                timeout=25,
+                allow_redirects=True,
+                curl_options=extra or None,
+            )
+        except Exception:
+            return None
+        body = resp.content or b""
+        if len(body) > MAX_BYTES:
+            return None
+        final_url = str(resp.url or url)
+        try:
+            assert_public_url(final_url)
+        except FetchError:
+            return None
+        content_type = safe_content_type(resp.headers.get("content-type") or "", "text/html; charset=utf-8")
+        status = int(resp.status_code or 0)
+        if is_cloudflare_challenge(status, resp.headers, body):
+            return None
+        if _host_is_91porn(final_url):
+            try:
+                merge_porn91_cookies({str(name): str(value) for name, value in resp.cookies.items()})
+            except Exception:
+                pass
+        return status, body, content_type, final_url
+
+    result = attempt(options)
+    if result is None and options:
+        result = attempt(None)
+    return result
 
 
 def fetch_upstream(url: str, accept: str, site: str):
     import requests
 
     session = requests.Session()
+    if _host_is_91porn(url):
+        host = (urlparse(url).hostname or "").lower()
+        for name, value in (load_porn91_session().get("cookies") or {}).items():
+            session.cookies.set(str(name), str(value), domain=host)
     current = url
     last_status = 0
     # Keep the searched link's root for the whole request, including redirects.
@@ -3088,6 +3599,14 @@ def fetch_upstream(url: str, accept: str, site: str):
     }
     first_host = urlparse(url).hostname or ""
     pins = dns_pins(first_host)
+    accept_l = (accept or "").lower()
+    document = "html" in accept_l or accept_l in ("", "*/*")
+    if document and _host_is_91porn(url):
+        impersonated = fetch_with_impersonate(url, accept, site, pins)
+        if impersonated:
+            status, _body, _content_type, final_url = impersonated
+            print(f"upstream {status} {urlparse(final_url).hostname} origin={site}")
+            return impersonated
     if pins:
         accept_l = (accept or "").lower()
         document = "html" in accept_l or accept_l in ("", "*/*")
@@ -3096,8 +3615,6 @@ def fetch_upstream(url: str, accept: str, site: str):
             status, body, content_type, final_url = curled
             print(f"upstream {status} {urlparse(final_url).hostname} origin={site}")
             return status, body, content_type, final_url
-        if _is_91porn_watch(current):
-            raise FetchError("The video page was blocked")
     for _ in range(10):
         assert_public_url(current)
         parts = urlparse(current)
@@ -3139,7 +3656,15 @@ def fetch_upstream(url: str, accept: str, site: str):
                     status, body, content_type, final_url = curled
                     print(f"upstream {status} {urlparse(final_url).hostname} origin={site}")
                     return status, body, content_type, final_url
+            impersonated = fetch_with_impersonate(current, accept, site, host_pins)
+            if impersonated:
+                status, body, content_type, final_url = impersonated
+                print(f"upstream {status} {urlparse(final_url).hostname} origin={site}")
+                return status, body, content_type, final_url
+            if _host_is_91porn(current):
+                raise FetchError("The site blocked this request")
         print(f"upstream {resp.status_code} {parts.hostname} origin={site}")
+        _keep_91_session(session)
         return resp.status_code, body, content_type, current
     raise FetchError(f"Too many redirects (last status {last_status})")
 
@@ -3543,9 +4068,18 @@ def _launch(job: dict) -> str:
     except FetchError as exc:
         return str(exc)
     playlist = ""
+    direct_file = ""
     if looks_like_html(content_type, body):
-        playlist = find_m3u8(decode_body(body, content_type))
-    if not playlist:
+        page_text = decode_body(body, content_type)
+        if site.get("id") == "91porn":
+            found = porn91_media_url(page_text)
+            if ".m3u8" in (found or "").lower():
+                playlist = found
+            elif ".mp4" in (found or "").lower():
+                direct_file = found
+        if not playlist and not direct_file:
+            playlist = find_m3u8(page_text)
+    if not playlist and not direct_file:
         if status < 400:
             return "No playlist link on this page"
         return f"Video page returned {status}"
@@ -3562,20 +4096,44 @@ def _launch(job: dict) -> str:
         return f"Could not prepare the download folder: {exc}"
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
+    if direct_file:
+        curl = shutil.which("curl") or shutil.which("curl.exe")
+        if not curl:
+            log_file.close()
+            return "curl is missing"
+        argv = [
+            curl,
+            "-L",
+            "--fail",
+            "-A",
+            UA,
+            "-H",
+            f"Referer: {site['domain'].rstrip('/')}/",
+            "-H",
+            f"Origin: {site['domain'].rstrip('/')}",
+            "-o",
+            str(output),
+            direct_file,
+        ]
+        cookie = _cookie_for_url(direct_file)
+        if cookie:
+            argv[5:5] = ["-H", f"Cookie: {cookie}"]
+    else:
+        argv = [
+            sys.executable,
+            "-u",
+            str(HLS_SCRIPT),
+            playlist,
+            "--origin",
+            site["domain"],
+            "--output",
+            str(output),
+            "--workdir",
+            str(workdir),
+        ]
     try:
         proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-u",
-                str(HLS_SCRIPT),
-                playlist,
-                "--origin",
-                site["domain"],
-                "--output",
-                str(output),
-                "--workdir",
-                str(workdir),
-            ],
+            argv,
             cwd=str(HLS_SCRIPT.parent),
             stdout=log_file,
             stderr=subprocess.STDOUT,
@@ -3823,8 +4381,63 @@ X_BEARER = (
     "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs"
     "%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
 )
-X_SEARCH_ID = "gkjsKepM6gl_HmFWoWKfgg"
+X_SEARCH_ID = "WcMk5GS1l9BTv_pVWxqS8A"
 X_PAGE_SIZE = 15
+X_SEARCH_FEATURES = {
+    "rweb_video_screen_enabled": True,
+    "rweb_cashtags_enabled": True,
+    "profile_label_improvements_pcf_label_in_post_enabled": True,
+    "responsive_web_profile_redirect_enabled": True,
+    "rweb_tipjar_consumption_enabled": True,
+    "verified_phone_label_enabled": True,
+    "creator_subscriptions_tweet_preview_api_enabled": True,
+    "responsive_web_graphql_timeline_navigation_enabled": True,
+    "premium_content_api_read_enabled": True,
+    "communities_web_enable_tweet_community_results_fetch": True,
+    "c9s_tweet_anatomy_moderator_badge_enabled": True,
+    "responsive_web_grok_analyze_button_fetch_trends_enabled": True,
+    "responsive_web_grok_analyze_post_followups_enabled": True,
+    "rweb_cashtags_composer_attachment_enabled": True,
+    "responsive_web_jetfuel_frame": True,
+    "rweb_sports_post_context_enabled": True,
+    "x_elections_post_context_enabled": True,
+    "responsive_web_grok_share_attachment_enabled": True,
+    "responsive_web_grok_annotations_enabled": True,
+    "articles_preview_enabled": True,
+    "responsive_web_edit_tweet_api_enabled": True,
+    "rweb_conversational_replies_downvote_enabled": True,
+    "graphql_is_translatable_rweb_tweet_is_translatable_enabled": True,
+    "view_counts_everywhere_api_enabled": True,
+    "longform_notetweets_consumption_enabled": True,
+    "responsive_web_twitter_article_tweet_consumption_enabled": True,
+    "content_disclosure_indicator_enabled": True,
+    "content_disclosure_ai_generated_indicator_enabled": True,
+    "responsive_web_grok_show_grok_translated_post": True,
+    "responsive_web_grok_analysis_button_from_backend": True,
+    "post_ctas_fetch_enabled": True,
+    "freedom_of_speech_not_reach_fetch_enabled": True,
+    "standardized_nudges_misinfo": True,
+    "tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled": True,
+    "longform_notetweets_rich_text_read_enabled": True,
+    "longform_notetweets_inline_media_enabled": True,
+    "responsive_web_nested_quote_preview_enabled": True,
+    "responsive_web_grok_image_annotation_enabled": True,
+    "responsive_web_grok_imagine_annotation_enabled": True,
+    "responsive_web_made_on_x_label_enabled": True,
+    "responsive_web_grok_community_note_auto_translation_is_enabled": True,
+    "responsive_web_enhance_cards_enabled": True,
+}
+X_SEARCH_TOGGLES = {
+    "withPayments": True,
+    "withDmBlocks": True,
+    "withAuxiliaryUserLabels": True,
+    "withArticleRichContentState": True,
+    "withArticlePlainText": True,
+    "withArticleSummaryText": True,
+    "withArticleVoiceOver": True,
+    "withGrokAnalyze": True,
+    "withDisallowedReplyControls": True,
+}
 
 
 def load_x_session() -> dict:
@@ -3853,7 +4466,11 @@ def _x_headers(session: dict) -> dict:
         "cookie": f"auth_token={session.get('auth_token')}; ct0={session.get('ct0')}",
         "user-agent": UA,
         "accept": "*/*",
-        "referer": "https://x.com/",
+        "content-type": "application/json",
+        "referer": "https://x.com/search",
+        "x-twitter-auth-type": "OAuth2Session",
+        "x-twitter-active-user": "yes",
+        "x-twitter-client-language": "en",
     }
 
 
@@ -3895,8 +4512,9 @@ def _tweet_cards(payload: dict) -> list:
         _walk_videos(result, urls)
         if not urls:
             continue
-        user = (((result.get("core") or {}).get("user_results") or {}).get("result") or {}).get("legacy") or {}
-        screen = user.get("screen_name") or ""
+        core_user = (((result.get("core") or {}).get("user_results") or {}).get("result") or {})
+        user = core_user.get("legacy") or {}
+        screen = user.get("screen_name") or (core_user.get("core") or {}).get("screen_name") or ""
         text = legacy.get("full_text") or legacy.get("text") or ""
         media = ((legacy.get("extended_entities") or {}).get("media") or [{}])[0]
         thumb = media.get("media_url_https") or media.get("media_url") or ""
@@ -3923,28 +4541,39 @@ def fetch_x_videos(query: str, cursor: str) -> dict:
         "count": X_PAGE_SIZE,
         "querySource": "typed_query",
         "product": "Latest",
+        "withGrokTranslatedBio": False,
     }
     if cursor:
         variables["cursor"] = cursor
-    params = {
-        "variables": json.dumps(variables, separators=(",", ":")),
-        "features": json.dumps({
-            "responsive_web_graphql_timeline_navigation_enabled": True,
-        }, separators=(",", ":")),
+    url = f"https://x.com/i/api/graphql/{X_SEARCH_ID}/SearchTimeline"
+    body = {
+        "variables": variables,
+        "features": X_SEARCH_FEATURES,
+        "fieldToggles": X_SEARCH_TOGGLES,
     }
-    url = f"https://x.com/i/api/graphql/{X_SEARCH_ID}/SearchTimeline?" + urlencode(params)
     try:
         import requests
-        resp = requests.get(url, headers=_x_headers(session), timeout=20)
+        resp = requests.post(url, headers=_x_headers(session), json=body, timeout=20)
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
+    if resp.status_code == 401:
+        return {"ok": False, "error": "X rejected this session. Paste auth_token and ct0 again."}
     if resp.status_code != 200:
         return {"ok": False, "error": f"X returned {resp.status_code}"}
     try:
         payload = resp.json()
     except ValueError:
         return {"ok": False, "error": "X returned non-JSON"}
+    messages = [
+        str(item.get("message") or "")
+        for item in (payload.get("errors") or [])
+        if isinstance(item, dict)
+    ]
+    if any("Suspended" in message for message in messages):
+        return {"ok": False, "error": "This X account is suspended, so search is blocked."}
     items, next_cursor = _tweet_cards(payload)
+    if not items and messages:
+        return {"ok": False, "error": messages[0][:180]}
     return {"ok": True, "videos": items, "cursor": next_cursor}
 
 
@@ -4022,6 +4651,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/x/login":
             self.serve_x_login()
             return
+        if path == "/api/91porn/login":
+            self.serve_91porn_login()
+            return
         if path == "/api/x/logout":
             save_x_session({})
             self.send_json(200, {"ok": True, "logged_in": False})
@@ -4045,6 +4677,42 @@ class Handler(BaseHTTPRequestHandler):
             return
         save_x_session({"auth_token": auth, "ct0": ct0})
         self.send_json(200, {"ok": True, "logged_in": True})
+
+    def serve_91porn_login(self):
+        length = int(self.headers.get("Content-Length") or "0")
+        if length < 0 or length > 20000:
+            self.send_bytes(
+                400,
+                porn91_login_page("", "Request is too large").encode("utf-8"),
+                "text/html; charset=utf-8",
+                [],
+            )
+            return
+        body = self.rfile.read(length) if length else b""
+        form = parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True)
+        username = (form.get("username") or [""])[0]
+        password = (form.get("password") or [""])[0]
+        nxt = porn91_next_path((form.get("next") or [""])[0])
+        ok, message = porn91_login(username, password)
+        if ok:
+            self.send_redirect(nxt or "/api/open?site=91porn&page=1")
+            return
+        self.send_bytes(
+            200,
+            porn91_login_page(nxt, message).encode("utf-8"),
+            "text/html; charset=utf-8",
+            [],
+        )
+
+    def send_redirect(self, location: str):
+        try:
+            self.send_response(303)
+            self.send_header("Location", location)
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
 
     def serve_x_download(self):
         length = int(self.headers.get("Content-Length") or "0")
@@ -4243,7 +4911,88 @@ class Handler(BaseHTTPRequestHandler):
                 [("X-Upstream-Status", "0"), ("X-Body-Kind", "html")],
             )
             return
+        if _looks_like_media(target):
+            self.stream_media(target, site)
+            return
         self.deliver_upstream(target, site, is_document)
+
+    def stream_media(self, target: str, site: str):
+        """Stream a full video or playlist. Documents stay on the 20 MB cap."""
+        import requests
+
+        headers = {
+            "User-Agent": UA,
+            "Accept": "*/*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Origin": site,
+            "Referer": site.rstrip("/") + "/",
+        }
+        cookie = _cookie_for_url(target)
+        if cookie:
+            headers["Cookie"] = cookie
+        if self.headers.get("Range"):
+            headers["Range"] = self.headers.get("Range")
+        try:
+            resp = requests.get(
+                target,
+                headers=headers,
+                stream=True,
+                timeout=(8, 60),
+                allow_redirects=True,
+            )
+        except requests.exceptions.RequestException:
+            self.send_bytes(502, error_page("Could not load the video"), "text/html; charset=utf-8", [])
+            return
+        try:
+            final_url = resp.url or target
+            content_type = safe_content_type(resp.headers.get("Content-Type", ""), "application/octet-stream")
+            path = urlparse(final_url).path.lower()
+            if "mpegurl" in content_type.lower() or path.endswith((".m3u8", ".m3u")):
+                raw = b""
+                for chunk in resp.iter_content(64 * 1024):
+                    if not chunk:
+                        continue
+                    raw += chunk
+                    if len(raw) > 2 * 1024 * 1024:
+                        self.send_bytes(502, error_page("Playlist is too large"), "text/html; charset=utf-8", [])
+                        return
+                text = rewrite_m3u8(raw.decode("utf-8", "replace"), final_url, request_origin(self), TOKEN, site)
+                self.send_bytes(
+                    200,
+                    text.encode("utf-8"),
+                    "application/vnd.apple.mpegurl",
+                    [],
+                )
+                return
+            status = resp.status_code if resp.status_code else 200
+            length = resp.headers.get("Content-Length") or ""
+            content_range = (resp.headers.get("Content-Range") or "").replace("\r", "").replace("\n", "")
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if length.isdigit():
+                self.send_header("Content-Length", length)
+            else:
+                self.send_header("Transfer-Encoding", "chunked")
+            if content_range:
+                self.send_header("Content-Range", content_range)
+            self.end_headers()
+            if length.isdigit():
+                for chunk in resp.iter_content(256 * 1024):
+                    if chunk:
+                        self.wfile.write(chunk)
+            else:
+                for chunk in resp.iter_content(256 * 1024):
+                    if not chunk:
+                        continue
+                    self.wfile.write(f"{len(chunk):X}\r\n".encode("ascii") + chunk + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
+        finally:
+            resp.close()
 
     def deliver_upstream(self, target: str, site: str, is_document: bool):
         """GET target with Origin and Referer set to the site root, then render it."""

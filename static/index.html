@@ -165,8 +165,15 @@
     }
 
     .x-tab svg { width: 14px; height: 14px; margin-right: 6px; fill: currentColor; vertical-align: -2px; }
-    .x-panel { padding: 18px; overflow: auto; }
-    .x-panel[hidden] { display: none; }
+    #x-panel {
+      position: absolute;
+      inset: 0;
+      z-index: 2;
+      padding: 18px;
+      overflow: auto;
+      background: var(--bg);
+    }
+    #x-panel[hidden] { display: none; }
     .x-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
     .x-head h2 { margin: 0; font-size: 16px; display: flex; align-items: center; gap: 8px; }
     .x-form, .x-tools { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
@@ -356,6 +363,10 @@
       background: var(--bg);
     }
 
+    #loading[hidden],
+    #empty[hidden],
+    iframe[hidden] { display: none !important; }
+
     #downloads-panel {
       position: absolute;
       inset: 0;
@@ -513,9 +524,22 @@
     let controller = null;
     let jobsTimer = 0;
     const downloadsPanel = document.getElementById("downloads-panel");
-    let active = sites.find((site) => site.enabled) || sites[0];
+    let active = sites.find((site) => site.id === "hanime1" && site.enabled)
+      || sites.find((site) => site.enabled)
+      || sites[0];
 
-    const GROUP_ORDER = ["JAPAN", "CHINESE", "KOREAN", "HENTAI"];
+    const hanime = sites.find((site) => site.id === "hanime1");
+    if (hanime) {
+      const tab = document.createElement("button");
+      tab.type = "button";
+      tab.textContent = hanime.name;
+      tab.dataset.id = hanime.id;
+      tab.setAttribute("aria-selected", hanime.id === active.id ? "true" : "false");
+      tab.addEventListener("click", () => selectSite(hanime));
+      tabs.appendChild(tab);
+    }
+
+    const GROUP_ORDER = ["JAPAN", "KOREAN"];
     const groups = {};
     for (const name of GROUP_ORDER) groups[name] = [];
     for (const site of sites) {
@@ -601,6 +625,8 @@
     }
 
     async function openX() {
+      if (controller) controller.abort();
+      controller = null;
       const res = await fetch("/api/x/status");
       const data = await res.json();
       showX(!!data.logged_in);
