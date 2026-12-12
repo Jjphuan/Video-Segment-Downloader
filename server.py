@@ -25,6 +25,8 @@ import re
 import secrets
 import shutil
 import socket
+import sqlite3
+from contextlib import closing
 import subprocess
 import sys
 import tempfile
@@ -43,7 +45,6 @@ DOWNLOAD_DIR = Path(__file__).with_name("downloads")
 X_SESSION_PATH = Path(__file__).with_name("x_session.json")
 PORN91_SESSION_PATH = Path(__file__).with_name("porn91_session.json")
 HLS_SCRIPT = Path(__file__).with_name("download_hls.py")
-SAVE_LOCK = threading.Lock()
 TOKEN = secrets.token_urlsafe(24)
 SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,160}$")
 DOWNLOAD_JOBS = {}
@@ -4091,13 +4092,52 @@ def path_crumbs(folder: Path):
 
 
 SETTINGS_PATH = INDEX_PATH.parent.parent / "download_settings.json"
+DATABASE_PATH = SETTINGS_PATH.with_name("viewer.sqlite3")
+
+
+def initialize_database():
+    with closing(sqlite3.connect(DATABASE_PATH)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS download_settings (id INTEGER PRIMARY KEY CHECK(id=1), default_path TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS favourite_folders (position INTEGER PRIMARY KEY, type TEXT NOT NULL, path TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS creator_favourites (platform TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(platform,path))")
+        if not db.execute("SELECT 1 FROM download_settings").fetchone():
+            settings = json.loads(SETTINGS_PATH.read_text(encoding="utf-8")) if SETTINGS_PATH.exists() else {"default": str(DOWNLOAD_DIR), "favourites": []}
+            write_folder_settings(db, settings)
+
+
+def write_folder_settings(db, settings):
+    db.execute("INSERT OR REPLACE INTO download_settings VALUES (1, ?)", (settings["default"],))
+    db.execute("DELETE FROM favourite_folders")
+    db.executemany("INSERT INTO favourite_folders VALUES (?, ?, ?)",
+                   [(i, item["type"], item["path"]) for i, item in enumerate(settings["favourites"])])
 
 
 def download_settings():
-    try:
-        return json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {"default": str(DOWNLOAD_DIR), "favourites": []}
+    with closing(sqlite3.connect(DATABASE_PATH)) as db:
+        db.execute("BEGIN")
+        default = db.execute("SELECT default_path FROM download_settings WHERE id=1").fetchone()[0]
+        rows = db.execute("SELECT type, path FROM favourite_folders ORDER BY position")
+        return {"default": default, "favourites": [{"type": kind, "path": path} for kind, path in rows]}
+
+
+def creator_favourite(data):
+    platform, path, action = data["platform"], data["path"], data["action"]
+    if platform != "hanime1" or not re.fullmatch(r"/(?:user/[0-9]+|watch\?v=[0-9]{1,20})", path):
+        raise ValueError("Unknown favourite page")
+    key = (platform, path)
+    with closing(sqlite3.connect(DATABASE_PATH)) as db, db:
+        if action in ("add", "import"):
+            name = data["name"]
+            if not isinstance(name, str) or not 0 < len(name) <= 200:
+                raise ValueError("Invalid creator name")
+            db.execute("INSERT OR IGNORE INTO creator_favourites VALUES (?, ?, ?)", (*key, name))
+        elif action == "remove":
+            db.execute("DELETE FROM creator_favourites WHERE platform=? AND path=?", key)
+        elif action != "read":
+            raise ValueError("Unknown favourite action")
+        saved = db.execute("SELECT 1 FROM creator_favourites WHERE platform=? AND path=?", key).fetchone()
+        return {"saved": bool(saved)}
 
 
 def save_download_settings(data):
@@ -4113,10 +4153,8 @@ def save_download_settings(data):
             raise ValueError("Unknown favourite type")
         favourites.append({"type": item["type"], "path": directory(item["path"])})
     settings = {"default": default, "favourites": favourites}
-    with SAVE_LOCK:
-        temp = SETTINGS_PATH.with_suffix(".tmp")
-        temp.write_text(json.dumps(settings, indent=2), encoding="utf-8")
-        temp.replace(SETTINGS_PATH)
+    with closing(sqlite3.connect(DATABASE_PATH)) as db, db:
+        write_folder_settings(db, settings)
     return settings
 
 
@@ -4876,6 +4914,12 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/download-settings":
             self.send_bytes(200, json.dumps(download_settings()).encode(), "application/json", [])
             return
+        if parsed.path == "/api/creator-favourites":
+            with closing(sqlite3.connect(DATABASE_PATH)) as db:
+                db.row_factory = sqlite3.Row
+                profiles = [dict(row) for row in db.execute("SELECT platform, path, name FROM creator_favourites")]
+            self.send_bytes(200, json.dumps(profiles).encode(), "application/json", [])
+            return
         if parsed.path == "/folder-settings.js":
             self.send_bytes(200, (INDEX_PATH.parent / "folder-settings.js").read_bytes(), "application/javascript", [])
             return
@@ -4921,7 +4965,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
-        if path == "/api/download-settings":
+        if path in ("/api/download-settings", "/api/creator-favourites"):
             if not token_ok(self.headers.get("X-Viewer-Token", "")):
                 self.send_json(403, {"detail": "Refresh the viewer and try again"})
                 return
@@ -4929,9 +4973,10 @@ class Handler(BaseHTTPRequestHandler):
                 size = int(self.headers.get("Content-Length") or 0)
                 if not 0 < size <= 64000:
                     raise ValueError("Invalid settings size")
-                result = save_download_settings(json.loads(self.rfile.read(size)))
+                data = json.loads(self.rfile.read(size))
+                result = save_download_settings(data) if path == "/api/download-settings" else creator_favourite(data)
                 self.send_json(200, result)
-            except (ValueError, KeyError, TypeError, FetchError, OSError) as exc:
+            except (ValueError, KeyError, TypeError, FetchError, OSError, sqlite3.Error) as exc:
                 self.send_json(400, {"detail": str(exc)})
             return
         if path == "/api/download":
@@ -5515,6 +5560,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    initialize_database()
     try:
         import requests  # noqa: F401
     except ImportError:

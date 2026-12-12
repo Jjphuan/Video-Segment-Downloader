@@ -479,7 +479,7 @@
     .settings-row-head strong { font-weight: 600; }
     #settings-panel button, #settings-panel select { color: inherit; font: inherit; font-size: 14px; border: 1px solid var(--line); background: var(--bar); border-radius: 9px; padding: 7px 13px; height: auto; cursor: pointer; }
     #settings-panel button:hover { background: var(--field); }
-    #favourite-platforms button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent-hover); }
+    #creator-favourites button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent-hover); }
     #favourite-profiles { margin-top: 20px; color: var(--muted); }
     #favourite-profiles a { color: var(--text); overflow-wrap: anywhere; }
     #settings-panel :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -584,6 +584,7 @@
       <section id="creator-favourites" hidden>
         <h1>Favourites</h1>
         <div class="dl-filters" role="group" aria-label="Filter favourites by platform" id="favourite-platforms"></div>
+        <div class="dl-filters" role="group" aria-label="HANIME favourite type" id="favourite-types"></div>
         <div id="favourite-profiles" aria-live="polite"></div>
       </section>
       </div></div>
@@ -888,34 +889,88 @@
 
     // This function runs inside the sandboxed results frame.
     function connectPageLinks(viewerOrigin, siteOrigin, siteId) {
-      const wrapper = document.getElementById("video-subscribe-form-wrapper");
-      const avatar = document.getElementById("video-user-avatar")?.closest("a[href]");
-      if (siteId === "hanime1" && wrapper && avatar) {
-        const target = new URL(avatar.href).searchParams.get("url");
-        const profile = target && new URL(target, siteOrigin);
-        if (profile && profile.origin === siteOrigin && /^\/user\/\d+\/?$/.test(profile.pathname)) {
+      if (siteId === "hanime1") setupHanimeFavourites();
+      function setupHanimeFavourites() {
+        const items = new Map();
+        function message(data) {
+          return new Promise(resolve => {
+            const channel = new MessageChannel();
+            channel.port1.onmessage = event => { channel.port1.close(); resolve(event.data); };
+            parent.postMessage(data, viewerOrigin, [channel.port2]);
+          });
+        }
+        function favourite(path, name, video, compact = false) {
           const button = document.createElement("button");
           button.type = "button";
-          button.style.cssText = "border:1px solid #4c7dff;border-radius:8px;margin-left:8px;padding:8px 14px;background:#141820;color:white;font:inherit;cursor:pointer";
-          wrapper.replaceChildren(button);
-          let saved = false;
-          async function update(action) {
-            button.disabled = true;
-            const channel = new MessageChannel();
-            channel.port1.onmessage = ({data}) => {
-              channel.port1.close();
-              saved = data.saved ?? saved;
-              button.textContent = data.error || (saved ? "★ Favourited" : "☆ Add to favourites");
-              button.setAttribute("aria-pressed", String(saved));
-              button.disabled = false;
-            };
-            const name = document.getElementById("video-artist-name")?.textContent.trim() || profile.pathname;
-            parent.postMessage({type:"creator-favourite", action, path:profile.pathname, name}, viewerOrigin, [channel.port2]);
+          button.disabled = true;
+          button.style.cssText = "border:1px solid #4c7dff;border-radius:8px;padding:6px 10px;background:#141820;color:white;font:inherit;cursor:pointer";
+          if (compact) button.style.cssText += ";position:absolute;right:6px;top:6px;z-index:2;font-size:19px;line-height:1";
+          function paint(saved) {
+            const label = video ? (saved ? "Remove favourites video" : "Add favourites video") :
+              (saved ? "Remove favourites user" : "Add favourites user");
+            button.title = button.ariaLabel = label;
+            button.setAttribute("aria-pressed", String(saved));
+            button.textContent = (saved ? "★" : "☆") + (compact ? "" : " " + label);
+            button.disabled = false;
           }
-          button.onclick = () => update(saved ? "remove" : "add");
-          button.textContent = "☆ Add to favourites";
-          update("read");
+          if (!items.has(path)) items.set(path, []);
+          items.get(path).push(paint);
+          button.textContent = "☆";
+          button.onclick = async event => {
+            event.preventDefault();
+            event.stopPropagation();
+            button.disabled = true;
+            const action = button.getAttribute("aria-pressed") === "true" ? "remove" : "add";
+            const result = await message({type:"creator-favourite", action, path, name});
+            if (result.error) { button.textContent = result.error; button.disabled = false; return; }
+            for (const sync of items.get(path)) sync(result.saved);
+          };
+          return button;
         }
+        function watchPath(url) {
+          const id = url.searchParams.get("v");
+          return url.origin === siteOrigin && url.pathname === "/watch" && /^[0-9]{1,20}$/.test(id) ? "/watch?v=" + id : "";
+        }
+        const page = new URL(document.baseURI);
+        const current = watchPath(page);
+        const heading = document.getElementById("shareBtn-title");
+        if (current) {
+          const title = heading?.textContent.trim() || document.title || current;
+          const downloads = document.querySelectorAll(".viewer-watch-download > button");
+          for (const download of downloads) {
+            const row = document.createElement("div");
+            row.style.cssText = "display:grid;grid-template-columns:auto minmax(0,max-content);align-items:stretch;gap:8px";
+            download.before(row);
+            const save = favourite(current, title, true);
+            save.style.whiteSpace = "normal";
+            row.append(download, save);
+          }
+          if (!downloads.length) (heading || document.querySelector("video#player"))?.after(favourite(current, title, true));
+        }
+        for (const card of document.querySelectorAll(".home-rows-videos-div")) {
+          const link = card.closest("a[href]");
+          const target = link && new URL(link.href).searchParams.get("url");
+          const path = target && watchPath(new URL(target, siteOrigin));
+          if (!path) continue;
+          const cover = card.querySelector(".video-card-inner") || card;
+          if (getComputedStyle(cover).position === "static") cover.style.position = "relative";
+          const title = card.querySelector(".home-rows-videos-title")?.textContent.trim() || card.querySelector("img")?.alt || path;
+          cover.appendChild(favourite(path, title, true, true));
+        }
+        const wrapper = document.getElementById("video-subscribe-form-wrapper");
+        const avatar = document.getElementById("video-user-avatar")?.closest("a[href]");
+        if (wrapper && avatar) {
+          const target = new URL(avatar.href).searchParams.get("url");
+          const profile = target && new URL(target, siteOrigin);
+          if (profile && profile.origin === siteOrigin && /^\/user\/\d+\/?$/.test(profile.pathname)) {
+            const name = document.getElementById("video-artist-name")?.textContent.trim() || profile.pathname;
+            wrapper.replaceChildren(favourite(profile.pathname.replace(/\/$/, ""), name, false));
+          }
+        }
+        if (items.size) message({type:"favourite-states", paths:[...items.keys()]}).then(result => {
+          const saved = new Set(result.paths);
+          for (const [path, controls] of items) for (const sync of controls) sync(saved.has(path));
+        });
       }
       window.chooseDownloadFolder = (preferred = "") => new Promise(resolve => {
         const channel = new MessageChannel();
@@ -965,16 +1020,19 @@
     window.addEventListener("message", (event) => {
       if (event.source !== frame.contentWindow || frame.hidden || event.origin !== "null") return;
       const data = event.data;
-      if (data?.type === "creator-favourite" && event.ports[0] && active.id === "hanime1" && /^\/user\/\d+\/?$/.test(data.path)) {
-        const path = data.path.replace(/\/$/, "");
-        const key = favouritePrefix + active.id + path;
+      if (data?.type === "favourite-states" && event.ports[0] && active.id === "hanime1" && Array.isArray(data.paths)) {
         const port = event.ports[0];
-        try {
-          if (data.action === "add") localStorage.setItem(key, JSON.stringify({platform: active.id, path, name: String(data.name || path).slice(0,200)}));
-          if (data.action === "remove") localStorage.removeItem(key);
-          port.postMessage({saved: localStorage.getItem(key) !== null});
-        } catch { port.postMessage({error: "Favourites unavailable"}); }
-        port.close();
+        migrateBrowserFavourites().then(() => folderRequest("/api/creator-favourites"))
+          .then(rows => port.postMessage({paths:rows.filter(row => row.platform === "hanime1" && data.paths.includes(row.path)).map(row => row.path)}),
+            () => port.postMessage({error:"Favourites unavailable"})).finally(() => port.close());
+        return;
+      }
+      if (data?.type === "creator-favourite" && event.ports[0] && active.id === "hanime1" && /^\/(?:user\/\d+|watch\?v=\d{1,20})$/.test(data.path)) {
+        const path = data.path.replace(/\/$/, "");
+        const port = event.ports[0];
+        updateFavourite(data.action, {platform: active.id, path, name: String(data.name || path).slice(0,200)})
+          .then(result => port.postMessage(result), () => port.postMessage({error: "Favourites unavailable"}))
+          .finally(() => port.close());
         return;
       }
       if (data?.type === "choose-folder" && event.ports[0]) {
@@ -1381,6 +1439,7 @@
       openSite(input.value, target);
     }
 
+    migrateBrowserFavourites().catch(() => {}); // Retry when favourites are next opened.
     renderLocation();
     refreshJobs();
   </script>

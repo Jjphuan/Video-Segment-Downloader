@@ -4,6 +4,8 @@ porn91_session.json
 x_session.json
 download_settings.json
 download_settings.tmp
+viewer.sqlite3
+viewer.sqlite3-*
 ffmpeg/x_session.json
 ffmpeg/*.exe
 __pycache__/

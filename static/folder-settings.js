@@ -3,6 +3,36 @@ const favouriteRows = document.getElementById("favourite-paths");
 const settingsResult = document.getElementById("settings-result");
 const settingsSearch = document.getElementById("settings-search");
 const favouritePrefix = "viewer.creator-favourite.";
+const favouriteUpdates = typeof BroadcastChannel === "function" ? new BroadcastChannel("viewer-favourites") : null;
+let favouriteMigration;
+function requestFavourite(action, profile) {
+  return folderRequest("/api/creator-favourites", {
+    method: "POST", headers: {"Content-Type": "application/json", "X-Viewer-Token": viewerToken},
+    body: JSON.stringify({...profile, action})
+  });
+}
+function migrateBrowserFavourites() {
+  if (!favouriteMigration) favouriteMigration = (async () => {
+    let keys;
+    try { keys = Object.keys(localStorage); } catch { return; }
+    for (const key of keys.filter(key => key.startsWith(favouritePrefix))) {
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      let profile;
+      try { profile = JSON.parse(raw); } catch { continue; }
+      if (profile?.platform !== "hanime1" || !/^\/user\/\d+$/.test(profile.path) || typeof profile.name !== "string") continue;
+      const result = await requestFavourite("import", profile);
+      if (result.saved && localStorage.getItem(key) === raw) localStorage.removeItem(key);
+    }
+  })().catch(error => { favouriteMigration = null; throw error; });
+  return favouriteMigration;
+}
+async function updateFavourite(action, profile) {
+  await migrateBrowserFavourites();
+  const result = await requestFavourite(action, profile);
+  if (action !== "read") favouriteUpdates?.postMessage("changed");
+  return result;
+}
 function filterSettings() {
   if (!document.getElementById("creator-favourites").hidden) return renderCreatorFavourites();
   const query = settingsSearch.value.trim().toLowerCase();
@@ -26,23 +56,26 @@ for (const link of document.querySelectorAll(".settings-nav [data-section]")) {
   };
 }
 
-function renderCreatorFavourites() {
+let favouriteRender = 0;
+async function renderCreatorFavourites() {
+  const version = ++favouriteRender;
   const filters = document.getElementById("favourite-platforms");
   const list = document.getElementById("favourite-profiles");
   const platforms = [{id:"all", name:"All"}, ...sites.filter(site => site.enabled), {id:"x", name:"X"}];
   const url = new URL(location.href);
   const selected = platforms.find(p => p.id === url.searchParams.get("platform"))?.id || "all";
-  const profiles = [];
-  filters.replaceChildren();
-  list.replaceChildren();
+  const selectedType = url.searchParams.get("type") === "users" ? "users" : "videos";
+  let profiles;
   try {
-    for (const key of Object.keys(localStorage)) {
-      if (key.startsWith(favouritePrefix)) profiles.push(JSON.parse(localStorage.getItem(key)));
-    }
+    await migrateBrowserFavourites();
+    profiles = await folderRequest("/api/creator-favourites");
   } catch {
-    list.textContent = "Saved favourites could not be read.";
+    if (version === favouriteRender) list.textContent = "Saved favourites could not be read.";
     return;
   }
+  if (version !== favouriteRender) return;
+  filters.replaceChildren();
+  list.replaceChildren();
   for (const platform of platforms) {
     const button = document.createElement("button");
     button.type = "button";
@@ -51,13 +84,33 @@ function renderCreatorFavourites() {
     button.onclick = () => {
       if (platform.id === "all") url.searchParams.delete("platform");
       else url.searchParams.set("platform", platform.id);
+      url.searchParams.delete("type");
       history.replaceState(history.state, "", url);
       renderCreatorFavourites();
     };
     filters.appendChild(button);
   }
+  const types = document.getElementById("favourite-types");
+  types.replaceChildren();
+  if (selected === "hanime1") {
+    for (const [value, title] of [["videos", "Videos"], ["users", "Users"]]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.setAttribute("aria-pressed", String(value === selectedType));
+      const count = profiles.filter(item => item.platform === selected && (item.path.startsWith("/watch?") ? "videos" : "users") === value).length;
+      button.textContent = title + " " + count;
+      button.onclick = () => {
+        url.searchParams.set("type", value);
+        history.replaceState(history.state, "", url);
+        renderCreatorFavourites();
+      };
+      types.appendChild(button);
+    }
+  }
   for (const profile of profiles.sort((a,b) => a.name.localeCompare(b.name))) {
     if (selected !== "all" && selected !== profile.platform) continue;
+    const isVideo = profile.path.startsWith("/watch?");
+    if (selected === "hanime1" && (isVideo ? "videos" : "users") !== selectedType) continue;
     if (!profile.name.toLowerCase().includes(settingsSearch.value.trim().toLowerCase())) continue;
     const row = document.createElement("div");
     row.className = "settings-row settings-row-head";
@@ -67,22 +120,29 @@ function renderCreatorFavourites() {
     link.onclick = event => {
       if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
       event.preventDefault();
-      navigate(link.pathname);
+      navigate(link.pathname + link.search);
     };
     const label = document.createElement("small");
-    label.textContent = platforms.find(p => p.id === profile.platform)?.name || profile.platform;
+    label.textContent = (platforms.find(p => p.id === profile.platform)?.name || profile.platform) + (isVideo ? " · Video" : " · User");
     const remove = document.createElement("button");
     remove.textContent = "Remove";
-    remove.onclick = () => {
-      localStorage.removeItem(favouritePrefix + profile.platform + profile.path);
-      renderCreatorFavourites();
+    remove.onclick = async () => {
+      remove.disabled = true;
+      try {
+        await updateFavourite("remove", profile);
+        renderCreatorFavourites();
+      } catch {
+        remove.disabled = false;
+        remove.textContent = "Retry removal";
+      }
     };
     row.append(link, label, remove);
     list.appendChild(row);
   }
-  if (!list.childElementCount) list.textContent = settingsSearch.value.trim() ? "No matching profiles." : "No favourite profiles here yet.";
+  if (!list.childElementCount) list.textContent = settingsSearch.value.trim() ? "No matching favourites." :
+    (selected === "hanime1" ? "No favourite " + selectedType + " yet." : "No favourites here yet.");
 }
-window.addEventListener("storage", () => {
+favouriteUpdates?.addEventListener("message", () => {
   if (location.pathname === "/settings" && !document.getElementById("creator-favourites").hidden) renderCreatorFavourites();
 });
 settingsForm.addEventListener("invalid", clearSettingsSearch, true);
