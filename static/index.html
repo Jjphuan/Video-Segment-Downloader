@@ -410,6 +410,21 @@
     }
 
     .dl-body { max-width: 860px; margin: 0 auto; padding: 8px 14px 24px; }
+    .dl-head { padding-left: 64px; }
+    .dl-filters { display: flex; gap: 6px; flex-wrap: wrap; margin: 10px 0 0; }
+    .dl-filters button { color: var(--muted); background: var(--field); border: 1px solid var(--line);
+      border-radius: 7px; padding: 6px 10px; font: inherit; font-size: 12px; cursor: pointer; }
+    .dl-filters button[aria-pressed="true"] { color: white; background: #243044; border-color: var(--accent); }
+    .dl-filters span { margin-left: 5px; font-variant-numeric: tabular-nums; }
+    .dl-subfilters { padding-left: 10px; border-left: 2px solid var(--line); }
+    .dl-subfilters[hidden] { display: none; }
+    .dl-status-tabs { display: flex; flex-wrap: wrap; gap: 2px 8px; border-bottom: 1px solid var(--line); }
+    .dl-status-tabs button { padding: 10px 4px; background: transparent; border: 0;
+      border-bottom: 2px solid transparent; color: var(--muted); font: inherit; font-size: 13px; cursor: pointer; }
+    .dl-status-tabs button[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
+    .dl-status-tabs span { margin-left: 3px; font-variant-numeric: tabular-nums; }
+    .dl-body [role="tabpanel"] { padding-top: 8px; }
+    .dl-site { display: block; color: var(--muted); font-size: 11px; margin-bottom: 3px; }
     .dl-body h2 { margin: 16px 0 8px; font-size: 13px; }
     .dl-note { margin: 8px 0 0; color: var(--muted); font-size: 12px; }
     #downloads-panel ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
@@ -441,6 +456,61 @@
       .tabs { width: 100%; overflow-x: auto; }
       form { width: 100%; }
     }
+    #search { max-width: 460px; flex: 1 1 180px; width: auto; }
+    #settings-link { margin-left: auto; flex: none; color: var(--text); font-size: 24px; text-decoration: none; padding: 3px 8px; }
+    #settings-panel:not([hidden]) { display: grid; height: 100%; grid-template-columns: clamp(224px,19.3vw,356px) minmax(0,1fr);
+      background: var(--bar); color: var(--text); font: 15px/1.5 "Segoe UI", system-ui, sans-serif; }
+    .settings-nav { display: flex; flex-direction: column; gap: 12px; padding: 21px 10px 16px; min-height: 0; }
+    .settings-nav h2 { margin: 0 5px; font-size: 22px; letter-spacing: -.6px; }
+    .settings-nav label { display: flex; gap: 8px; align-items: center; border: 1px solid var(--line); border-radius: 24px; padding: 8px 14px; color: var(--muted); }
+    .settings-nav svg { flex: none; }
+    .settings-nav a { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-radius: 10px; text-decoration: none; color: inherit; }
+    .settings-nav a[aria-current], #settings-link[aria-current] { background: var(--field); color: var(--accent-hover); }
+    .settings-nav .settings-exit { margin-top: auto; color: var(--muted); }
+    .settings-nav small { margin: 12px 6px -6px; color: var(--muted); font-weight: 600; }
+    .settings-content { border: 1px solid var(--line); border-radius: 16px 0 0 16px; background: var(--bg); min-height: 0; overflow: auto; }
+    .settings-inner { width: min(910px, calc(100% - 80px)); margin: 0 auto; padding: 42px 0; }
+    .settings-inner h1 { margin: 0; font-size: 34px; letter-spacing: -1px; }
+    .settings-inner p { margin: 5px 0 0; color: var(--muted); }
+    #folder-settings-form { display: block; margin-top: 48px; }
+    #folder-settings-form h2 { margin: 0 0 14px; font-size: 17px; }
+    .settings-row { padding: 22px 0; border-top: 1px solid var(--line); }
+    .settings-row-head { display: flex; align-items: center; justify-content: space-between; gap: 20px; }
+    .settings-row-head strong { font-weight: 600; }
+    #settings-panel button, #settings-panel select { color: inherit; font: inherit; font-size: 14px; border: 1px solid var(--line); background: var(--bar); border-radius: 9px; padding: 7px 13px; height: auto; cursor: pointer; }
+    #settings-panel button:hover { background: var(--field); }
+    #favourite-platforms button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent-hover); }
+    #favourite-profiles { margin-top: 20px; color: var(--muted); }
+    #favourite-profiles a { color: var(--text); overflow-wrap: anywhere; }
+    #settings-panel :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .default-path-row, .fav-row { display: flex; align-items: center; gap: 8px; }
+    .default-path-row { width: min(48%,440px); flex: none; }
+    .settings-row input { min-width: 0; width: 100%; color: var(--text); background: var(--field); border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px; }
+    .fav-row { margin-top: 12px; }
+    .settings-actions { display: flex; gap: 16px; align-items: center; border-top: 1px solid var(--line); padding-top: 22px; }
+    #settings-panel button[type="submit"] { background: var(--accent); color: white; border-color: transparent; font-weight: 600; }
+    #folder-dialog button { background: var(--field); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 9px; }
+    @media(max-width: 760px) {
+      #settings-panel:not([hidden]) { display: flex; flex-direction: column; overflow: auto; }
+      .settings-nav { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; padding: 12px 16px; gap: 8px; flex: none; }
+      .settings-nav input { width: 100%; }
+      .settings-nav h2 { grid-area: 1 / 1; }
+      .settings-nav .settings-exit { grid-area: 1 / 2; }
+      .settings-nav small { display: none; }
+      .settings-content { overflow: visible; flex: 1 0 auto; border-radius: 14px 14px 0 0; }
+      .settings-inner { width: auto; padding: 24px 18px; }
+      .settings-inner h1 { font-size: 28px; }
+      #folder-settings-form { margin-top: 28px; }
+      .settings-row-head { flex-wrap: wrap; gap: 12px; }
+      .default-path-row { width: 100%; }
+      .fav-row { flex-wrap: wrap; }
+      .fav-row input { flex-basis: 100%; order: -1; }
+    }
+    #folder-dialog { background: var(--bar); color: var(--text); width: min(460px, 90vw); border: 1px solid var(--line); border-radius: 12px; }
+    #folder-dialog::backdrop { background: #0009; }
+    #folder-options { display: grid; gap: 8px; margin-bottom: 12px; }
+    #folder-dialog button { cursor: pointer; overflow-wrap: anywhere; text-align: left; }
+    #folder-location { overflow-wrap: anywhere; }
   </style>
 </head>
 <body>
@@ -467,6 +537,7 @@
         </label>
         <button type="submit" id="go">Search</button>
       </form>
+      <a id="settings-link" href="/settings" aria-label="Settings" title="Settings">&#9881;</a>
     </header>
     <p id="status" role="status">Loading the home page.</p>
     <div id="shelf" hidden>
@@ -477,6 +548,47 @@
     </div>
   </div>
   <main>
+    <section id="settings-panel" hidden>
+      <nav class="settings-nav" aria-label="Settings">
+        <h2>Settings</h2>
+        <label><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg><input id="settings-search" type="search" placeholder="Search settings" aria-label="Search settings"></label>
+        <small>App</small>
+        <a href="/settings" data-section="download" aria-current="page"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>Download</a>
+        <a href="/settings?section=favourites" data-section="favourites"><span aria-hidden="true">☆</span> Favourites</a>
+        <a class="settings-exit" href="/">← Back to viewer</a>
+      </nav>
+      <div class="settings-content"><div class="settings-inner">
+      <div id="download-section"><h1 id="download-settings" tabindex="-1">Download</h1>
+      <p>Choose where your videos are saved.</p>
+      <form id="folder-settings-form">
+        <h2>Download folders</h2>
+        <section class="settings-row"><div class="settings-row-head">
+        <div><strong><label for="default-path">Default download path</label></strong><p>The folder offered first for each download.</p></div>
+        <div class="default-path-row">
+          <input required id="default-path" placeholder="Enter an existing folder path">
+          <button type="button" id="browse-default" aria-haspopup="dialog">Browse…</button>
+        </div>
+        </div></section>
+        <section class="settings-row"><div class="settings-row-head">
+        <div><strong>Favourite download paths</strong><p>Choose Main path to browse subfolders or Destination to save directly.</p></div>
+        <button type="button" id="add-favourite">Add favourite</button></div>
+        <div id="favourite-paths"></div>
+        </section>
+        <p id="settings-no-results" hidden>No matching settings.</p>
+        <div class="settings-actions">
+        <button type="submit">Save settings</button>
+        <output id="settings-result" aria-live="polite"></output>
+        </div>
+      </form>
+      </div>
+      <section id="creator-favourites" hidden>
+        <h1>Favourites</h1>
+        <div class="dl-filters" role="group" aria-label="Filter favourites by platform" id="favourite-platforms"></div>
+        <div id="favourite-profiles" aria-live="polite"></div>
+      </section>
+      </div></div>
+    </section>
+    <dialog id="folder-dialog" aria-labelledby="folder-title"><h2 id="folder-title">Download to</h2><p id="folder-location"></p><div id="folder-options"></div><button type="button" id="folder-cancel">Cancel</button></dialog>
     <div id="empty" hidden>
       <p></p>
     </div>
@@ -514,17 +626,35 @@
       </div>
     </section>
     <section id="downloads-panel" hidden>
-      <div class="dl-head" id="download-summary">Downloads</div>
+      <div class="dl-head">
+        <div id="download-summary">Downloads</div>
+        <div class="dl-filters" id="download-filters" role="group" aria-label="Filter downloads by source">
+          <button type="button" data-source="all">ALL <span></span></button>
+          <button type="button" data-source="hanime1">HAMINE <span></span></button>
+          <button type="button" data-source="japan">JAPAN <span></span></button>
+          <button type="button" data-source="x">X <span></span></button>
+        </div>
+        <div id="download-subfilters"></div>
+      </div>
       <div class="dl-body">
-        <p class="dl-note">Up to 3 at once. A failed download retries 3 times.</p>
-        <h2>Downloading</h2>
-        <ul id="dl-running"></ul>
-        <h2>Queued</h2>
-        <ul id="dl-queued"></ul>
-        <h2>Completed</h2>
-        <ul id="dl-done"></ul>
-        <h2>Failed</h2>
-        <ul id="dl-failed"></ul>
+        <div class="dl-status-tabs" role="tablist" aria-label="Download status">
+          <button type="button" role="tab" id="tab-active" data-status="active" aria-controls="panel-active" aria-selected="true">Downloading &amp; Queued <span></span></button>
+          <button type="button" role="tab" id="tab-failed" data-status="failed" aria-controls="panel-failed" aria-selected="false" tabindex="-1">Failed <span></span></button>
+          <button type="button" role="tab" id="tab-completed" data-status="completed" aria-controls="panel-completed" aria-selected="false" tabindex="-1">Completed <span></span></button>
+        </div>
+        <section id="panel-active" role="tabpanel" aria-labelledby="tab-active" tabindex="0">
+          <p class="dl-note">Up to 3 at once. A failed download retries 3 times.</p>
+          <h2>Downloading</h2>
+          <ul id="dl-running"></ul>
+          <h2>Queued</h2>
+          <ul id="dl-queued"></ul>
+        </section>
+        <section id="panel-failed" role="tabpanel" aria-labelledby="tab-failed" tabindex="0" hidden>
+          <ul id="dl-failed"></ul>
+        </section>
+        <section id="panel-completed" role="tabpanel" aria-labelledby="tab-completed" tabindex="0" hidden>
+          <ul id="dl-done"></ul>
+        </section>
       </div>
     </section>
     <iframe
@@ -536,6 +666,7 @@
     ></iframe>
   </main>
   <script id="site-data" type="application/json">__SITES_JSON__</script>
+  <script src="/folder-settings.js"></script>
   <script>
     const sites = JSON.parse(document.getElementById("site-data").textContent);
     const tabs = document.getElementById("tabs");
@@ -547,14 +678,20 @@
     const emptyText = empty.querySelector("p");
     const loading = document.getElementById("loading");
     const backBtn = document.getElementById("back");
-    const pageStack = [];
+    const viewerToken = "__VIEWER_TOKEN__";
     let frame = document.getElementById("frame");
     let controller = null;
     let jobsTimer = 0;
     const downloadsPanel = document.getElementById("downloads-panel");
-    let active = sites.find((site) => site.id === "hanime1" && site.enabled)
+    const downloadFilters = document.querySelectorAll("#download-filters button");
+    const statusTabs = Array.from(document.querySelectorAll(".dl-status-tabs [role=tab]"));
+    const downloadSites = new Map(sites.map(site => [site.id, site]));
+    let latestJobs = null;
+    let readingJobs = false;
+    const defaultSite = sites.find((site) => site.id === "hanime1" && site.enabled)
       || sites.find((site) => site.enabled)
       || sites[0];
+    let active = defaultSite;
 
     const hanime = sites.find((site) => site.id === "hanime1");
     if (hanime) {
@@ -615,7 +752,7 @@
     xTab.className = "x-tab";
     xTab.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>X';
     xTab.setAttribute("aria-selected", "false");
-    xTab.addEventListener("click", () => openX());
+    xTab.addEventListener("click", () => navigatePanel("x"));
     tabs.appendChild(xTab);
 
     const downloadsTab = document.createElement("button");
@@ -627,7 +764,7 @@
     downloadBadge.hidden = true;
     downloadsTab.appendChild(downloadBadge);
     downloadsTab.setAttribute("aria-selected", "false");
-    downloadsTab.addEventListener("click", () => openDownloads());
+    downloadsTab.addEventListener("click", () => navigatePanel("downloads"));
     tabs.appendChild(downloadsTab);
 
     const xPanel = document.getElementById("x-panel");
@@ -653,12 +790,17 @@
     }
 
     async function openX() {
-      if (controller) controller.abort();
-      controller = null;
-      const res = await fetch("/api/x/status");
-      const data = await res.json();
-      showX(!!data.logged_in);
-      if (data.logged_in) loadXVideos(false);
+      const mine = new AbortController();
+      controller = mine;
+      try {
+        const res = await fetch("/api/x/status", { signal: mine.signal });
+        const data = await res.json();
+        if (controller !== mine) return;
+        showX(!!data.logged_in);
+        if (data.logged_in) loadXVideos(false);
+      } catch (err) {
+        if (!mine.signal.aborted) setStatus("Could not open X", "error");
+      }
     }
 
     async function loadXVideos(more) {
@@ -706,7 +848,9 @@
     }
 
     async function downloadX(video) {
-      const body = new URLSearchParams({ url: video.url, slug: video.id || "video" });
+      const folder = await pickDownloadFolder();
+      if (folder === null) return;
+      const body = new URLSearchParams({ url: video.url, slug: video.id || "video", folder });
       const res = await fetch("/api/x/download", { method: "POST", body });
       const data = await res.json();
       setStatus(data.ok ? "Saved " + (data.output || "") : (data.detail || "Download failed"), data.ok ? "ok" : "bad");
@@ -742,90 +886,145 @@
       statusEl.title = text;
     }
 
+    // This function runs inside the sandboxed results frame.
+    function connectPageLinks(viewerOrigin, siteOrigin, siteId) {
+      const wrapper = document.getElementById("video-subscribe-form-wrapper");
+      const avatar = document.getElementById("video-user-avatar")?.closest("a[href]");
+      if (siteId === "hanime1" && wrapper && avatar) {
+        const target = new URL(avatar.href).searchParams.get("url");
+        const profile = target && new URL(target, siteOrigin);
+        if (profile && profile.origin === siteOrigin && /^\/user\/\d+\/?$/.test(profile.pathname)) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.style.cssText = "border:1px solid #4c7dff;border-radius:8px;margin-left:8px;padding:8px 14px;background:#141820;color:white;font:inherit;cursor:pointer";
+          wrapper.replaceChildren(button);
+          let saved = false;
+          async function update(action) {
+            button.disabled = true;
+            const channel = new MessageChannel();
+            channel.port1.onmessage = ({data}) => {
+              channel.port1.close();
+              saved = data.saved ?? saved;
+              button.textContent = data.error || (saved ? "★ Favourited" : "☆ Add to favourites");
+              button.setAttribute("aria-pressed", String(saved));
+              button.disabled = false;
+            };
+            const name = document.getElementById("video-artist-name")?.textContent.trim() || profile.pathname;
+            parent.postMessage({type:"creator-favourite", action, path:profile.pathname, name}, viewerOrigin, [channel.port2]);
+          }
+          button.onclick = () => update(saved ? "remove" : "add");
+          button.textContent = "☆ Add to favourites";
+          update("read");
+        }
+      }
+      window.chooseDownloadFolder = (preferred = "") => new Promise(resolve => {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = event => { channel.port1.close(); resolve(event.data); };
+        parent.postMessage({type: "choose-folder", preferred}, viewerOrigin, [channel.port2]);
+      });
+      function navigateLink(event, proxy) {
+        if (proxy.origin !== viewerOrigin || proxy.pathname !== "/proxy") return;
+        const raw = proxy.searchParams.get("url");
+        if (!raw) return;
+        const target = new URL(raw);
+        if (target.origin !== siteOrigin) return;
+        if (/\.(mp4|m3u8?|webm|mpd|jpg|jpeg|png|webp|gif|svg)$/i.test(target.pathname)) return;
+        for (const [key, value] of proxy.searchParams) {
+          if (!["token", "origin", "url"].includes(key)) target.searchParams.append(key, value);
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        parent.postMessage({ type: "viewer-nav", href: target.href }, viewerOrigin);
+      }
+      document.addEventListener("click", (event) => {
+        if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        if (event.target.closest?.("button, input, select, textarea")) return;
+        const link = event.target.closest?.("a[href], [data-href]");
+        if (!link || link.hasAttribute("download")) return;
+        const href = link.getAttribute("href") || link.dataset.href;
+        if (href) navigateLink(event, new URL(href, document.baseURI));
+      }, true);
+      document.addEventListener("submit", (event) => {
+        const form = event.target;
+        if (form.id !== "hentai-form" || form.method.toLowerCase() !== "get") return;
+        const proxy = new URL(form.action);
+        proxy.search = new URLSearchParams(new FormData(form)).toString();
+        navigateLink(event, proxy);
+      }, true);
+    }
+
     function showHtml(html) {
       const next = frame.cloneNode(false);
       next.hidden = false;
-      next.srcdoc = html;
+      const args = JSON.stringify([location.origin, active.domain, active.id]).replace(/</g, "\\u003c");
+      next.srcdoc = html + "<script>(" + connectPageLinks.toString() + ")(..." + args + ")<\/script>";
       frame.replaceWith(next);
       frame = next;
     }
 
-    let navController = null;
-
     window.addEventListener("message", (event) => {
+      if (event.source !== frame.contentWindow || frame.hidden || event.origin !== "null") return;
       const data = event.data;
-      if (!data || data.type !== "viewer-nav" || typeof data.href !== "string") return;
-      if (event.origin !== "null" && event.origin !== location.origin) return;
-      let url;
-      try {
-        url = new URL(data.href, location.href);
-      } catch (err) {
+      if (data?.type === "creator-favourite" && event.ports[0] && active.id === "hanime1" && /^\/user\/\d+\/?$/.test(data.path)) {
+        const path = data.path.replace(/\/$/, "");
+        const key = favouritePrefix + active.id + path;
+        const port = event.ports[0];
+        try {
+          if (data.action === "add") localStorage.setItem(key, JSON.stringify({platform: active.id, path, name: String(data.name || path).slice(0,200)}));
+          if (data.action === "remove") localStorage.removeItem(key);
+          port.postMessage({saved: localStorage.getItem(key) !== null});
+        } catch { port.postMessage({error: "Favourites unavailable"}); }
+        port.close();
         return;
       }
-      if (url.origin !== location.origin || url.pathname !== "/proxy") return;
-      const target = url.searchParams.get("url") || "";
-      if (!/^https:\/\/hanime1\.me\//.test(target)) return;
-      openProxied(url.pathname + url.search);
-    });
-
-    function clearPageStack() {
-      pageStack.length = 0;
-      backBtn.hidden = true;
-    }
-
-    backBtn.addEventListener("click", () => {
-      if (navController) navController.abort();
-      const prev = pageStack.pop();
-      backBtn.hidden = pageStack.length === 0;
-      if (!prev) return;
-      showHtml(prev.html);
-      setStatus(prev.status, prev.kind);
-    });
-
-    async function openProxied(path) {
-      if (navController) navController.abort();
-      const mine = new AbortController();
-      navController = mine;
-      button.disabled = true;
-      button.textContent = "Loading";
-      loading.hidden = false;
-      empty.hidden = true;
-      try {
-        const res = await fetch(path, {
-          method: "GET",
-          headers: { "X-Viewer": "document" },
-          signal: mine.signal,
-        });
-        const html = await res.text();
-        if (navController !== mine) return;
-        if (frame.srcdoc) {
-          pageStack.push({
-            html: frame.srcdoc,
-            status: statusEl.textContent,
-            kind: statusEl.dataset.kind || "",
-          });
-        }
-        showHtml(html);
-        backBtn.hidden = pageStack.length === 0;
-        loading.hidden = true;
-        const title = new DOMParser().parseFromString(html, "text/html").querySelector("title");
-        const name = title && title.textContent ? title.textContent.trim() : "Video";
-        setStatus(active.name + " · " + name.slice(0, 80), res.ok ? "ok" : "warn");
-      } catch (err) {
-        if (err.name === "AbortError") return;
-        loading.hidden = true;
-        setStatus(err.message || "Could not open the video", "error");
-      } finally {
-        if (navController === mine) {
-          button.disabled = false;
-          button.textContent = "Search";
-        }
+      if (data?.type === "choose-folder" && event.ports[0]) {
+        const port = event.ports[0];
+        pickDownloadFolder(typeof data.preferred === "string" ? data.preferred : "").then(folder => { port.postMessage(folder); port.close(); });
+        return;
       }
+      if (data?.type !== "viewer-nav" || typeof data.href !== "string") return;
+      let target;
+      try { target = new URL(data.href); } catch { return; }
+      if (target.origin !== active.domain) return;
+      navigate("/view/" + active.id + target.pathname + target.search + target.hash);
+    });
+
+    function navigate(path, state = {}) {
+      if (new URL(path, location.origin).href !== location.href) {
+        history.pushState({ viewerBack: true, ...state }, "", path);
+      }
+      renderLocation();
     }
+
+    const settingsLink = document.getElementById("settings-link");
+    const settingsExit = document.querySelector(".settings-exit");
+    for (const link of [settingsLink, settingsExit, document.querySelector(".brand")]) {
+      link.addEventListener("click", event => {
+        if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+        event.preventDefault();
+        if (link === settingsLink) {
+          if (location.pathname !== "/settings") navigate("/settings", {
+            returnTo: location.pathname + location.search + location.hash, site: active.id
+          });
+        } else if (link === settingsExit && history.state?.returnTo) {
+          history.back();
+        } else {
+          navigate("/");
+        }
+      });
+    }
+
+    function navigatePanel(panel) {
+      if (panel === "downloads") return navigate("/downloads?" + new URLSearchParams({ site: active.id }));
+      navigate("/?" + new URLSearchParams({ site: active.id, panel }));
+    }
+
+    backBtn.addEventListener("click", () => history.back());
+    window.addEventListener("popstate", renderLocation);
 
     function markTabs(downloads) {
       for (const tab of tabs.querySelectorAll("button")) {
-        const on = downloads ? tab.id === "downloads-tab" : tab.dataset.id === active.id;
+        const on = location.pathname !== "/settings" && (downloads ? tab.id === "downloads-tab" : tab.dataset.id === active.id);
         tab.setAttribute("aria-selected", on ? "true" : "false");
       }
       for (const group of tabs.querySelectorAll(".tab-group")) {
@@ -836,23 +1035,14 @@
     }
 
     function selectSite(site) {
-      if (typeof xPanel !== "undefined") xPanel.hidden = true;
-      active = site;
-      input.value = "";
-      markTabs(false);
-      const next = new URL(location.href);
-      next.searchParams.set("site", site.id);
-      next.searchParams.delete("q");
-      history.replaceState(null, "", next);
-      openSite("");
+      navigate("/?" + new URLSearchParams({ site: site.id }));
     }
 
-    async function openSite(query) {
-      if (controller) controller.abort();
+    async function openSite(query, target) {
       const mine = new AbortController();
       controller = mine;
       hideDownloads();
-      clearPageStack();
+      markTabs(false);
       const label = active.name;
       if (!active.enabled) {
         empty.hidden = false;
@@ -865,18 +1055,18 @@
         button.textContent = "Search";
         return;
       }
-      hideDownloads();
-      markTabs(false);
       button.disabled = true;
       button.textContent = "Loading";
       empty.hidden = true;
       frame.hidden = true;
       loading.hidden = false;
-      const params = new URLSearchParams({ site: active.id, page: "1" });
-      if (query) params.set("q", query);
+      const params = target
+        ? new URLSearchParams({ token: viewerToken, origin: active.domain, url: target })
+        : new URLSearchParams({ site: active.id, page: "1" });
+      if (!target && query) params.set("q", query);
       setStatus((query ? "Searching" : "Loading") + " " + label + (query ? " · " + query : ""), "");
       try {
-        const res = await fetch("/api/open?" + params.toString(), {
+        const res = await fetch((target ? "/proxy?" : "/api/open?") + params, {
           method: "GET",
           headers: { "X-Viewer": "document" },
           signal: mine.signal,
@@ -887,7 +1077,9 @@
         const kind = res.headers.get("X-Body-Kind") || "html";
         showHtml(html);
         loading.hidden = true;
-        const place = query ? "Search · " + query : "Home";
+        const place = target
+          ? (new DOMParser().parseFromString(html, "text/html").title.trim().slice(0, 80) || new URL(target).pathname)
+          : (query ? "Search · " + query : "Home");
         if (!res.ok || upstream === "0") {
           const detail = new DOMParser().parseFromString(html, "text/html").querySelector("p");
           setStatus(detail && detail.textContent ? detail.textContent : "Could not load", "error");
@@ -919,6 +1111,7 @@
       const retry = job.retries ? " · retry " + job.retries + " of " + (job.retry_limit || 3) : "";
       if (job.status === "running") {
         if (job.phase === "combining") return "Combining" + retry;
+        if (job.site === "x") return job.total ? job.percent + "%" : "Downloading";
         if (job.total) return job.percent + "% · " + job.done + " / " + job.total + retry;
         return "Starting" + retry;
       }
@@ -941,12 +1134,15 @@
         const item = document.createElement("li");
         const row = document.createElement("div");
         row.className = "row";
+        const source = document.createElement("small");
+        source.className = "dl-site";
+        source.textContent = downloadSites.get(job.site)?.name || job.site?.toUpperCase() || "Unknown site";
         const name = document.createElement("strong");
         name.textContent = job.slug;
         const state = document.createElement("span");
         state.textContent = jobLabel(job);
         row.append(name, state);
-        item.appendChild(row);
+        item.append(source, row);
         if (job.status === "running" || job.status === "done") {
           const bar = document.createElement("div");
           bar.className = "bar";
@@ -971,11 +1167,118 @@
       jobsTimer = setTimeout(refreshJobs, downloadsPanel.hidden ? 2000 : 1000);
     }
 
+    function setDownloadFilter(key, value) {
+      const url = new URL(location.href);
+      if (key === "filter") url.searchParams.delete("subsite");
+      if (value === "all" || (key === "status" && value === "active")) url.searchParams.delete(key);
+      else url.searchParams.set(key, value);
+      navigate(url.pathname + url.search);
+    }
+
+    const downloadSubgroups = new Map();
+    for (const group of GROUP_ORDER) {
+      const members = groups[group];
+      if (!members.length) continue;
+      const row = document.createElement("div");
+      row.className = "dl-filters dl-subfilters";
+      row.hidden = true;
+      row.setAttribute("role", "group");
+      row.setAttribute("aria-label", "Filter " + group + " downloads by site");
+      for (const site of [{ id: "all", name: "All " + group }, ...members]) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.dataset.subsite = site.id;
+        button.append(site.name, document.createElement("span"));
+        button.addEventListener("click", () => setDownloadFilter("subsite", site.id));
+        row.appendChild(button);
+      }
+      document.getElementById("download-subfilters").appendChild(row);
+      downloadSubgroups.set(group.toLowerCase(), row);
+    }
+
+    for (const filter of downloadFilters) {
+      filter.addEventListener("click", () => {
+        setDownloadFilter("filter", filter.dataset.source);
+      });
+    }
+
+    statusTabs.forEach((tab, index) => {
+      tab.addEventListener("click", () => setDownloadFilter("status", tab.dataset.status));
+      tab.addEventListener("keydown", event => {
+        const last = statusTabs.length - 1;
+        const next = { ArrowRight: (index + 1) % statusTabs.length,
+          ArrowLeft: (index + last) % statusTabs.length, Home: 0, End: last }[event.key];
+        if (next === undefined) return;
+        event.preventDefault();
+        statusTabs[next].focus();
+        statusTabs[next].click();
+      });
+    });
+
+    function renderDownloadList() {
+      const params = new URLSearchParams(location.search);
+      const requested = params.get("filter");
+      const selected = Array.from(downloadFilters).find(button => button.dataset.source === requested)?.dataset.source || "all";
+      const jobs = latestJobs || [];
+      function matches(job, filter) {
+        if (filter === "all") return true;
+        if (downloadSubgroups.has(filter)) return downloadSites.get(job.site)?.group?.toLowerCase() === filter;
+        return job.site === filter;
+      }
+      for (const button of downloadFilters) {
+        const filter = button.dataset.source;
+        button.setAttribute("aria-pressed", String(filter === selected));
+        button.querySelector("span").textContent = latestJobs ? jobs.filter(job => matches(job, filter)).length : "";
+      }
+      const groupJobs = jobs.filter(job => matches(job, selected));
+      const requestedSite = params.get("subsite");
+      const selectedSite = downloadSubgroups.has(selected) && downloadSites.get(requestedSite)?.group?.toLowerCase() === selected
+        ? requestedSite : "all";
+      for (const [group, row] of downloadSubgroups) {
+        row.hidden = group !== selected;
+        if (row.hidden) continue;
+        for (const button of row.children) {
+          const site = button.dataset.subsite;
+          button.setAttribute("aria-pressed", String(site === selectedSite));
+          const count = site === "all" ? groupJobs.length : groupJobs.filter(job => job.site === site).length;
+          button.querySelector("span").textContent = latestJobs ? count : "";
+        }
+      }
+      const visible = selectedSite === "all" ? groupJobs : groupJobs.filter(job => job.site === selectedSite);
+      const running = visible.filter(job => job.status === "running");
+      const queued = visible.filter(job => job.status === "queued");
+      const failed = visible.filter(job => job.status === "failed");
+      const completed = visible.filter(job => job.status === "done");
+      const counts = { active: running.length + queued.length, failed: failed.length, completed: completed.length };
+      const selectedTab = statusTabs.find(tab => tab.dataset.status === params.get("status")) || statusTabs[0];
+      for (const tab of statusTabs) {
+        const current = tab === selectedTab;
+        tab.setAttribute("aria-selected", String(current));
+        tab.tabIndex = current ? 0 : -1;
+        document.getElementById(tab.getAttribute("aria-controls")).hidden = !current;
+        tab.querySelector("span").textContent = latestJobs ? counts[tab.dataset.status] : "";
+      }
+      if (!latestJobs) return;
+      document.getElementById("download-summary").textContent =
+        visible.length + (visible.length === 1 ? " download" : " downloads") + " · " + running.length + " downloading · " + queued.length + " queued";
+      if (selectedTab.dataset.status === "active") {
+        fillDownloadList("dl-running", running, "Nothing downloading");
+        fillDownloadList("dl-queued", queued, "Nothing queued");
+      } else if (selectedTab.dataset.status === "failed") {
+        fillDownloadList("dl-failed", failed, "Nothing failed");
+      } else {
+        fillDownloadList("dl-done", completed.sort((a, b) => b.finished - a.finished), "Nothing completed");
+      }
+    }
+
     async function refreshJobs() {
+      if (readingJobs) return;
+      readingJobs = true;
       try {
         const res = await fetch("/api/downloads");
         const data = await res.json();
         const jobs = data.jobs || [];
+        latestJobs = jobs;
         const active = (data.running || 0) + (data.queued || 0);
         downloadBadge.hidden = active === 0;
         downloadBadge.textContent = active > 9 ? "9+" : String(active);
@@ -990,13 +1293,7 @@
           shelf.hidden = true;
         }
         if (!downloadsPanel.hidden) {
-          document.getElementById("download-summary").textContent =
-            "Downloading " + (data.running || 0) + " of " + (data.limit || 3) + " · Queued " + (data.queued || 0);
-          fillDownloadList("dl-running", jobs.filter((job) => job.status === "running"), "Nothing downloading");
-          fillDownloadList("dl-queued", jobs.filter((job) => job.status === "queued"), "Nothing queued");
-          const done = jobs.filter((job) => job.status === "done").sort((a, b) => (b.finished || 0) - (a.finished || 0));
-          fillDownloadList("dl-done", done, "Nothing completed");
-          fillDownloadList("dl-failed", jobs.filter((job) => job.status === "failed"), "Nothing failed");
+          renderDownloadList();
           setStatus("Downloads", "ok");
         }
       } catch (err) {
@@ -1005,13 +1302,11 @@
           setStatus(err.message || "Could not read downloads", "error");
         }
       }
+      readingJobs = false;
       scheduleJobs();
     }
 
     function openDownloads() {
-      if (typeof xPanel !== "undefined") xPanel.hidden = true;
-      if (controller) controller.abort();
-      controller = null;
       markTabs(true);
       button.disabled = false;
       button.textContent = "Search";
@@ -1019,12 +1314,13 @@
       loading.hidden = true;
       frame.hidden = true;
       downloadsPanel.hidden = false;
+      renderDownloadList();
       document.getElementById("shelf").hidden = true;
       setStatus("Downloads", "");
       refreshJobs();
     }
 
-    document.getElementById("shelf-open").addEventListener("click", () => openDownloads());
+    document.getElementById("shelf-open").addEventListener("click", () => navigatePanel("downloads"));
 
     document.addEventListener("keydown", (event) => {
       if (event.key === "/" && document.activeElement !== input && !event.ctrlKey && !event.metaKey && !event.altKey) {
@@ -1040,23 +1336,52 @@
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       const query = input.value.trim();
-      const next = new URL(location.href);
-      next.searchParams.set("site", active.id);
-      if (query) next.searchParams.set("q", query);
-      else next.searchParams.delete("q");
-      history.replaceState(null, "", next);
-      openSite(query);
+      const params = new URLSearchParams({ site: active.id });
+      if (query) params.set("q", query);
+      navigate("/?" + params);
     });
 
-    const initial = new URLSearchParams(location.search);
-    const requested = sites.find((site) => site.id === initial.get("site"));
-    if (requested) {
-      active = requested;
-      markTabs(false);
+    function renderLocation() {
+      if (controller) controller.abort();
+      controller = null;
+      const params = new URLSearchParams(location.search);
+      const route = location.pathname.match(/^\/view\/([^/]+)(\/.*)$/);
+      const siteId = route ? route[1] : params.get("site") || history.state?.site;
+      active = sites.find(site => site.id === siteId) || defaultSite;
+      backBtn.hidden = !history.state?.viewerBack;
+      input.value = route ? "" : params.get("q") || "";
+      xPanel.hidden = true;
+      const settings = document.getElementById("settings-panel");
+      settings.hidden = location.pathname !== "/settings";
+      settingsLink.removeAttribute("aria-current");
+      if (!settings.hidden) {
+        settingsLink.setAttribute("aria-current", "page");
+        settingsExit.href = history.state?.returnTo || "/";
+        markTabs(false);
+        frame.hidden = downloadsPanel.hidden = empty.hidden = loading.hidden = backBtn.hidden = true;
+        button.disabled = false;
+        button.textContent = "Search";
+        const favourites = params.get("section") === "favourites";
+        document.getElementById("download-section").hidden = favourites;
+        document.getElementById("creator-favourites").hidden = !favourites;
+        for (const link of document.querySelectorAll(".settings-nav [data-section]")) {
+          if (link.dataset.section === (favourites ? "favourites" : "download")) link.setAttribute("aria-current", "page");
+          else link.removeAttribute("aria-current");
+        }
+        if (favourites) renderCreatorFavourites();
+        else loadFolderSettings();
+        setStatus("Settings", "");
+        return;
+      }
+      button.disabled = false;
+      button.textContent = "Search";
+      if (location.pathname === "/downloads" || (!route && params.get("panel") === "downloads")) return openDownloads();
+      if (!route && params.get("panel") === "x") return openX();
+      const target = route ? active.domain + route[2] + location.search + location.hash : "";
+      openSite(input.value, target);
     }
-    const initialQuery = initial.get("q") || "";
-    if (initialQuery) input.value = initialQuery;
-    openSite(initialQuery);
+
+    renderLocation();
     refreshJobs();
   </script>
 </body>

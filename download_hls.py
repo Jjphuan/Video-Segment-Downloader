@@ -14,6 +14,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 try:
@@ -45,6 +47,51 @@ def download_file(session, url: str, dest: str):
     return dest
 
 
+def download_mp4(session, url: str, output: str):
+    from server import FetchError, assert_public_url
+
+    part = None
+    try:
+        for _ in range(10):
+            assert_public_url(url)
+            with session.get(url, stream=True, allow_redirects=False, timeout=(8, 60)) as response:
+                if response.is_redirect:
+                    url = urljoin(url, response.headers["Location"])
+                    continue
+                if response.status_code != 200:
+                    raise ValueError(f"Video file returned HTTP {response.status_code}")
+                length = response.headers.get("Content-Length", "")
+                total = int(length) if length.isdigit() and not response.headers.get("Content-Encoding") else 0
+                count = 0
+                percent = -1
+                with tempfile.NamedTemporaryFile(dir=Path(output).parent, suffix=".part", delete=False) as handle:
+                    part = Path(handle.name)
+                    for chunk in response.iter_content(256 * 1024):
+                        if not chunk:
+                            continue
+                        if not count and chunk[4:8] != b"ftyp":
+                            raise ValueError("The player source did not return an MP4 file")
+                        handle.write(chunk)
+                        count += len(chunk)
+                        if total and count * 100 // total > percent:
+                            percent = count * 100 // total
+                            print(f"Progress: {percent}%")
+                if not count or (total and count != total):
+                    raise ValueError("Incomplete MP4 transfer")
+                part.replace(output)
+                print(f"Done! Output: {output}")
+                return
+        raise ValueError("Too many redirects for the video file")
+    except requests.RequestException as exc:
+        # Request exceptions can include the signed media URL in their message.
+        raise SystemExit(f"MP4 transfer failed ({type(exc).__name__})") from None
+    except (OSError, ValueError, FetchError) as exc:
+        raise SystemExit(str(exc)) from None
+    finally:
+        if part is not None:
+            part.unlink(missing_ok=True)
+
+
 def parse_m3u8(text: str, base_url: str):
     """Very simple m3u8 parser – returns list of segment URLs."""
     segments = []
@@ -66,11 +113,17 @@ def ffmpeg_path() -> str:
 
 def main():
     parser = argparse.ArgumentParser(description="Simple HLS downloader with custom Origin")
-    parser.add_argument("url", help="m3u8 playlist URL")
+    parser.add_argument("url", help="Playlist or direct MP4 URL")
+    parser.add_argument("--direct", action="store_true", help="Save a single MP4 file")
     parser.add_argument("--origin", required=True, help="Origin header value (e.g. https://missav.live)")
     parser.add_argument("--output", default="output.mp4", help="Output MP4 filename")
     parser.add_argument("--workdir", default="hls_temp", help="Temporary folder for segments")
     args = parser.parse_args()
+
+    if args.direct:
+        with make_session(args.origin) as session:
+            download_mp4(session, args.url, args.output)
+        return
 
     ffmpeg = ffmpeg_path()
     if not ffmpeg:

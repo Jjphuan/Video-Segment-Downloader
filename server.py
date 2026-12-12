@@ -32,8 +32,9 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse, urlsplit, urlunparse
 
 INDEX_PATH = Path(__file__).with_name("static") / "index.html"
 FAVICON_PATH = Path(__file__).with_name("static") / "favicon.svg"
@@ -42,7 +43,6 @@ DOWNLOAD_DIR = Path(__file__).with_name("downloads")
 X_SESSION_PATH = Path(__file__).with_name("x_session.json")
 PORN91_SESSION_PATH = Path(__file__).with_name("porn91_session.json")
 HLS_SCRIPT = Path(__file__).with_name("download_hls.py")
-SAVE_DIR = DOWNLOAD_DIR
 SAVE_LOCK = threading.Lock()
 TOKEN = secrets.token_urlsafe(24)
 SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,160}$")
@@ -176,6 +176,7 @@ def public_sites():
             "id": site["id"],
             "name": site["name"],
             "group": site.get("group") or "",
+            "domain": site["domain"],
             "enabled": site["enabled"],
         }
         for site in SITES
@@ -508,45 +509,19 @@ def prepare_html(text: str, base: str, origin: str, token: str, site: str) -> st
         text = base_tag + text
     entry = site_for_domain(site)
     if entry and entry.get("id") == "hanime1":
-        text = anchor_hanime_form(text) + HANIME_CLICK_SCRIPT
+        text = anchor_hanime_form(text) + HANIME_ARTIST_SCRIPT
     if entry and entry.get("id") == "91porn":
         text += AGE_GATE_SCRIPT
     return text
 
 
-HANIME_CLICK_SCRIPT = """
+HANIME_ARTIST_SCRIPT = """
 <script>
-document.addEventListener("click", function (event) {
-  var node = event.target;
-  if (!node || !node.closest || parent === window) return;
-  var link = node.closest("a[href]");
-  var href = link ? (link.href || "") : "";
-  if (!href) {
-    var row = node.closest("[data-href]");
-    href = row ? (row.getAttribute("data-href") || "") : "";
-  }
-  if (!href || href.indexOf("/proxy") < 0) return;
-  var decoded = href;
-  try { decoded = decodeURIComponent(href); } catch (err) {}
-  if (decoded.indexOf("hanime1.me/") < 0) return;
-  event.preventDefault();
-  event.stopPropagation();
-  parent.postMessage({type: "viewer-nav", href: href}, "*");
-}, true);
-document.addEventListener("submit", function (event) {
-  var form = event.target;
-  if (!form || !form.action || parent === window) return;
-  if (String(form.method || "get").toLowerCase() !== "get") return;
-  if (form.action.indexOf("/proxy") < 0) return;
-  event.preventDefault();
-  event.stopPropagation();
-  var url = new URL(form.action, location.href);
-  url.search = "";
-  new FormData(form).forEach(function (value, key) {
-    url.searchParams.append(key, value);
-  });
-  parent.postMessage({type: "viewer-nav", href: url.toString()}, "*");
-}, true);
+{
+  const artist = document.getElementById("video-artist-name");
+  const profile = document.getElementById("video-user-avatar")?.closest("a[href]");
+  if (artist && profile) artist.href = profile.href;
+}
 </script>
 """
 
@@ -888,8 +863,8 @@ def _drop_div_by_id(text: str, element_id: str) -> str:
     return text
 
 
-def _drop_balanced(text: str, open_at: int, tag: str) -> str:
-    """Remove one element, including nested tags of the same name."""
+def _drop_balanced(text: str, open_at: int, tag: str, replacement: str = "") -> str:
+    """Replace one element, including nested tags of the same name."""
     tag = tag.lower()
     open_token = f"<{tag}"
     close_token = f"</{tag}>"
@@ -910,7 +885,7 @@ def _drop_balanced(text: str, open_at: int, tag: str) -> str:
             depth -= 1
             i += len(close_token)
             if depth == 0:
-                return text[:open_at] + text[i:]
+                return text[:open_at] + replacement + text[i:]
             continue
         i += 1
     return text
@@ -930,6 +905,122 @@ def _drop_by_class(text: str, class_name: str, tag: str = "div") -> str:
             return text
         text = updated
     return text
+
+
+class HanimePlayerSources(HTMLParser):
+    """Read the watch player only; the same document includes video previews."""
+
+    def __init__(self, page_url):
+        super().__init__()
+        self.page_url = page_url
+        self.in_player = False
+        self.sources = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "video":
+            self.in_player = attrs.get("id") == "player"
+        if not self.in_player or tag not in ("video", "source") or not attrs.get("src"):
+            return
+        url = urljoin(self.page_url, attrs["src"])
+        parsed = urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return
+        path = parsed.path.lower()
+        mime = (attrs.get("type") or "").lower()
+        if mime == "video/mp4" or path.endswith(".mp4"):
+            kind = "mp4"
+        elif "mpegurl" in mime or path.endswith((".m3u8", ".m3u")):
+            kind = "hls"
+        else:
+            return
+        size = attrs.get("size") or ""
+        self.sources.append((int(size) if size.isascii() and size.isdigit() else 0, kind, url))
+
+    def handle_endtag(self, tag):
+        if tag == "video":
+            self.in_player = False
+
+
+def hanime_player_source(text: str, page_url: str):
+    player = HanimePlayerSources(page_url)
+    player.feed(text)
+    if not player.sources:
+        return "", ""
+    _, kind, url = max(player.sources, key=lambda item: item[0])
+    return kind, url
+
+
+HANIME_DOWNLOAD_SCRIPT = """
+<script>
+(() => {
+  const panels = document.querySelectorAll(".viewer-watch-download");
+  if (!panels.length) return;
+  const endpoint = panels[0].dataset.endpoint;
+  async function update(start = false) {
+    for (const panel of panels) panel.querySelector("button").disabled = true;
+    try {
+      const folder = start && window.chooseDownloadFolder ? await window.chooseDownloadFolder() : "";
+      if (folder === null) return update();
+      const response = await fetch(endpoint, start ? {method: "POST", body: new URLSearchParams({folder})} : {});
+      const job = await response.json();
+      const busy = job.status === "queued" || job.status === "running";
+      let note = "";
+      if (job.status === "queued") note = "Queued";
+      if (job.status === "running") note = job.phase === "combining" ? "Combining…" :
+        (job.total ? "Downloading " + job.percent + "%" : "Downloading…");
+      if (job.status === "done") note = "Saved to " + job.output;
+      if (!job.ok) note = job.detail || "Download failed";
+      for (const panel of panels) {
+        panel.querySelector("button").disabled = busy;
+        panel.querySelector("output").textContent = note;
+      }
+      if (busy) setTimeout(update, 1500);
+    } catch {
+      for (const panel of panels) {
+        panel.querySelector("button").disabled = false;
+        panel.querySelector("output").textContent = "Could not reach the download queue";
+      }
+    }
+  }
+  for (const panel of panels) panel.querySelector("button").onclick = () => update(true);
+  update();
+})();
+</script>"""
+
+
+def hanime_download_controls(text: str, page_url: str, origin: str) -> str:
+    parsed = urlsplit(page_url)
+    slug = parse_qs(parsed.query).get("v", [""])[0]
+    if parsed.path.rstrip("/") != "/watch" or not re.fullmatch(r"[0-9]{1,20}", slug):
+        return text
+    kind, _ = hanime_player_source(text, page_url)
+    endpoint = html.escape(f"{origin}/api/download?site=hanime1&slug={slug}", quote=True)
+    control = (
+        f'<div class="viewer-watch-download" data-endpoint="{endpoint}">'
+        '<button type="button" disabled>Download</button><output aria-live="polite"></output></div>'
+        if kind else '<p>Download unavailable for this video.</p>'
+    )
+    grid = re.search(r"""<div\b[^>]*\bclass=(["'])[^"']*\bsidebar-ad-grid\b[^"']*\1""", text, re.I)
+    mobile = control
+    if grid:
+        replaced = _drop_balanced(text, grid.start(), "div", control)
+        if replaced != text:
+            text = replaced
+            mobile = '<div class="viewer-mobile-download">' + control + '</div>'
+    heading = re.search(r"""<h3\b[^>]*\bid=(["'])shareBtn-title\1""", text, re.I)
+    if heading:
+        text = text[:heading.start()] + mobile + text[heading.start():]
+    else:
+        text = re.sub(r"</video\s*>", lambda m: m[0] + mobile, text, count=1, flags=re.I)
+    return text + """<style>
+.viewer-watch-download {margin: 0 0 15px; padding: 12px 0}
+.viewer-watch-download button {background: #d43b64; color: white; border: 0; border-radius: 5px;
+  font: inherit; font-weight: 600; padding: 9px 22px; cursor: pointer}
+.viewer-watch-download button:disabled {opacity: .65; cursor: default}
+.viewer-watch-download output {display: block; color: inherit; overflow-wrap: anywhere}
+@media (min-width: 992px) {.viewer-mobile-download {display: none}}
+</style>""" + (HANIME_DOWNLOAD_SCRIPT if kind else "")
 
 
 def strip_hanime_nav(text: str) -> str:
@@ -2495,6 +2586,10 @@ if (batch) {{
     }} catch (err) {{
       folder = "";
     }}
+    if (window.chooseDownloadFolder) {{
+      folder = await window.chooseDownloadFolder(folder);
+      if (folder === null) {{ batch.disabled = false; note.textContent = ""; return; }}
+    }}
     let started = 0;
     let failed = 0;
     for (const slug of slugs) {{
@@ -3422,7 +3517,9 @@ if (button && job) {{
     job.textContent = "Starting download…";
     if (picker) picker.hidden = true;
     try {{
-      const body = new URLSearchParams({{ site, slug, folder: savePath }});
+      const folder = window.chooseDownloadFolder ? await window.chooseDownloadFolder(savePath) : savePath;
+      if (folder === null) {{ button.disabled = false; job.textContent = ""; return; }}
+      const body = new URLSearchParams({{ site, slug, folder }});
       const res = await fetch("/api/download", {{
         method: "POST",
         headers: {{ "Content-Type": "application/x-www-form-urlencoded" }},
@@ -3926,9 +4023,17 @@ def target_from_query(path: str) -> str:
             continue
         for value in values:
             extra.append((key, value))
+    target = urlsplit(raw)
+    query = target.query
     if extra:
-        raw += ("&" if urlparse(raw).query else "?") + urlencode(extra)
-    return raw
+        query += ("&" if query else "") + urlencode(extra)
+    # Decoding the outer proxy query can leave literal Unicode in the HTTP
+    # request target. Keep existing escapes and query separators intact.
+    safe = "/:@!$&'()*+,;=%"
+    return target._replace(
+        path=quote(target.path, safe=safe),
+        query=quote(query, safe=safe + "?"),
+    ).geturl()
 
 
 def download_fields(path: str, body: bytes, content_type: str):
@@ -3985,19 +4090,40 @@ def path_crumbs(folder: Path):
     return crumbs
 
 
-def remember_save_dir(folder: Path):
-    global SAVE_DIR
+SETTINGS_PATH = INDEX_PATH.parent.parent / "download_settings.json"
+
+
+def download_settings():
+    try:
+        return json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"default": str(DOWNLOAD_DIR), "favourites": []}
+
+
+def save_download_settings(data):
+    def directory(value):
+        if not isinstance(value, str) or not Path(value).is_absolute():
+            raise ValueError("Enter an absolute folder path")
+        return str(resolve_save_dir(value))
+
+    default = directory(data["default"])
+    favourites = []
+    for item in data["favourites"]:
+        if item["type"] not in ("main", "destination"):
+            raise ValueError("Unknown favourite type")
+        favourites.append({"type": item["type"], "path": directory(item["path"])})
+    settings = {"default": default, "favourites": favourites}
     with SAVE_LOCK:
-        SAVE_DIR = folder
+        temp = SETTINGS_PATH.with_suffix(".tmp")
+        temp.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+        temp.replace(SETTINGS_PATH)
+    return settings
 
 
 def current_save_dir() -> Path:
-    with SAVE_LOCK:
-        folder = SAVE_DIR
-    try:
+    folder = Path(download_settings()["default"])
+    if folder == DOWNLOAD_DIR:
         folder.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        pass
     return folder
 
 
@@ -4013,31 +4139,32 @@ def resolve_save_dir(folder: str) -> Path:
     return resolved
 
 
-def list_folders(folder: str) -> dict:
+def list_folders(folder: str, include_all: bool = False) -> dict:
     """Drives plus the folders inside the requested path."""
     resolved = resolve_save_dir(folder)
     names = []
     try:
         children = list(resolved.iterdir())
     except OSError:
+        if include_all:
+            raise FetchError("Cannot read this folder")
         children = []
     for child in children:
         try:
-            if child.name.startswith(".") or not child.is_dir():
+            if (not include_all and child.name.startswith(".")) or not child.is_dir():
                 continue
         except OSError:
             continue
         names.append(child.name)
     names.sort(key=str.lower)
     parent = "" if resolved.parent == resolved else str(resolved.parent)
-    remember_save_dir(resolved)
     return {
         "ok": True,
         "path": str(resolved),
         "parent": parent,
         "drives": list_drives(),
         "crumbs": path_crumbs(resolved),
-        "dirs": [{"name": name, "path": str(resolved / name)} for name in names[:400]],
+        "dirs": [{"name": name, "path": str(resolved / name)} for name in (names if include_all else names[:400])],
     }
 
 
@@ -4097,6 +4224,8 @@ def _parse_log(path: str):
                         total = int(number)
                 elif line.startswith("Downloading:"):
                     done += 1
+                elif re.fullmatch(r"Progress: \d{1,3}%", line):
+                    done, total = int(line[10:-1]), 100
                 elif line.startswith("Combining"):
                     phase = "combining"
                 elif line.startswith("Done!"):
@@ -4249,14 +4378,24 @@ def _launch(job: dict) -> str:
     slug = job["slug"]
     page_url = watch_page_url(site["domain"], slug)
     try:
-        status, body, content_type, _final_url = fetch_upstream(page_url, "text/html", site["domain"])
+        status, body, content_type, final_url = fetch_upstream(page_url, "text/html", site["domain"])
     except FetchError as exc:
         return str(exc)
     playlist = ""
     direct_file = ""
     if looks_like_html(content_type, body):
         page_text = decode_body(body, content_type)
-        if site.get("id") == "91porn":
+        if site["id"] == "hanime1":
+            if status >= 400:
+                return f"Video page returned {status}"
+            kind, source = hanime_player_source(page_text, final_url)
+            if kind == "mp4":
+                direct_file = source
+            elif kind == "hls":
+                playlist = source
+            else:
+                return "No downloadable source in this watch player"
+        elif site.get("id") == "91porn":
             found = porn91_media_url(page_text)
             if ".m3u8" in (found or "").lower():
                 playlist = found
@@ -4274,14 +4413,18 @@ def _launch(job: dict) -> str:
         parts = DOWNLOAD_DIR / site["id"]
         parts.mkdir(parents=True, exist_ok=True)
         workdir = parts / f"{slug}-parts"
-        workdir.mkdir(parents=True, exist_ok=True)
+        if not direct_file:
+            workdir.mkdir(parents=True, exist_ok=True)
         log_path = parts / f"{slug}.log"
         log_file = open(log_path, "w", encoding="utf-8")
     except OSError as exc:
         return f"Could not prepare the download folder: {exc}"
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
-    if direct_file:
+    if direct_file and site["id"] == "hanime1":
+        argv = [sys.executable, "-u", str(HLS_SCRIPT), direct_file, "--direct",
+                "--origin", site["domain"], "--output", str(output)]
+    elif direct_file:
         curl = shutil.which("curl") or shutil.which("curl.exe")
         if not curl:
             log_file.close()
@@ -4373,9 +4516,18 @@ def load_download_history() -> None:
     for site_dir in DOWNLOAD_DIR.iterdir():
         if not site_dir.is_dir():
             continue
+        if site_dir.name == "x":
+            # X saves MP4s directly and older downloads have no queue log.
+            for video in site_dir.glob("*.mp4"):
+                try:
+                    if video.is_file() and (stat := video.stat()).st_size > 0:
+                        found.append((stat.st_mtime, "x", video.stem, str(video), ""))
+                except OSError:
+                    continue
         for log in site_dir.glob("*.log"):
             slug = log.stem
-            if "-" not in slug or not SLUG_RE.fullmatch(slug):
+            numeric_watch = site_dir.name == "hanime1" and re.fullmatch(r"[0-9]{1,20}", slug)
+            if site_dir.name != "x" and (not SLUG_RE.fullmatch(slug) or ("-" not in slug and not numeric_watch)):
                 continue
             match = None
             for match in _DONE_RE.finditer(_tail_text(log)):
@@ -4412,7 +4564,6 @@ def enqueue_download(site: dict, slug: str, folder: str = ""):
         chosen = resolve_save_dir(folder)
     except FetchError as exc:
         return {"ok": False, "status": "failed", "detail": str(exc), "site": site["id"], "slug": slug}
-    remember_save_dir(chosen)
     key = f"{site['id']}:{slug}"
     with DOWNLOAD_LOCK:
         current = DOWNLOAD_JOBS.get(key)
@@ -4457,109 +4608,6 @@ def downloads_payload() -> dict:
         "queued": queued,
         "jobs": jobs,
     }
-
-
-def render_downloads_page() -> str:
-    return """<!DOCTYPE html>
-<html><head><meta charset="utf-8"><style>
-body { margin: 0; background: #f4f6f8; color: #1c2430; font: 13px/1.4 "Segoe UI", sans-serif; }
-header {
-  position: sticky; top: 0; z-index: 2; background: #fff; border-bottom: 1px solid #e3e6ec;
-  padding: 12px 14px; font-weight: 650;
-}
-main { max-width: 860px; margin: 0 auto; padding: 8px 14px 24px; }
-h2 { margin: 16px 0 8px; font-size: 13px; }
-ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
-li { background: #fff; border: 1px solid #e3e6ec; border-radius: 10px; padding: 10px 12px; }
-li.empty { color: #6b7280; background: transparent; border-style: dashed; }
-.top { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
-strong { font-size: 13px; }
-.top span { color: #3c4658; font-size: 12px; font-weight: 650; white-space: nowrap; }
-.bar { height: 8px; margin-top: 8px; border-radius: 999px; background: #e8ebf0; overflow: hidden; }
-.bar span { display: block; height: 100%; background: #d97706; width: 0; }
-p { margin: 6px 0 0; color: #5c677a; font-size: 12px; word-break: break-all; }
-</style></head>
-<body>
-<header id="summary">Downloads</header>
-<main>
-<p>Up to """ + str(MAX_DOWNLOADS) + """ at once. A failed download retries """ + str(MAX_RETRIES) + """ times.</p>
-<section><h2>Downloading</h2><ul id="running"></ul></section>
-<section><h2>Queued</h2><ul id="queued"></ul></section>
-<section><h2>Completed</h2><ul id="done"></ul></section>
-<section><h2>Failed</h2><ul id="failed"></ul></section>
-</main>
-<script>
-const RETRIES = """ + str(MAX_RETRIES) + """;
-function label(job) {
-  const retry = job.retries ? " · retry " + job.retries + " of " + (job.retry_limit || RETRIES) : "";
-  if (job.status === "running") {
-    if (job.phase === "combining") return "Combining" + retry;
-    if (job.total) return job.percent + "% · " + job.done + " / " + job.total + retry;
-    return "Starting" + retry;
-  }
-  if (job.status === "queued") return "Waiting" + retry;
-  if (job.status === "done") return "Saved";
-  return "Failed";
-}
-function renderJob(job) {
-  const item = document.createElement("li");
-  const top = document.createElement("div");
-  top.className = "top";
-  const name = document.createElement("strong");
-  name.textContent = job.slug;
-  const state = document.createElement("span");
-  state.textContent = label(job);
-  top.append(name, state);
-  item.appendChild(top);
-  if (job.status === "running" || job.status === "done") {
-    const bar = document.createElement("div");
-    bar.className = "bar";
-    const fill = document.createElement("span");
-    fill.style.width = (job.percent || 0) + "%";
-    bar.appendChild(fill);
-    item.appendChild(bar);
-  }
-  const note = job.status === "done" ? (job.output || "") : (job.detail || "");
-  if (note) {
-    const line = document.createElement("p");
-    line.textContent = note;
-    item.appendChild(line);
-  }
-  return item;
-}
-function fillList(id, jobs, empty) {
-  const list = document.getElementById(id);
-  list.replaceChildren();
-  if (!jobs.length) {
-    const item = document.createElement("li");
-    item.className = "empty";
-    item.textContent = empty;
-    list.appendChild(item);
-    return;
-  }
-  jobs.forEach((job) => list.appendChild(renderJob(job)));
-}
-async function refresh() {
-  try {
-    const res = await fetch("/api/downloads");
-    const data = await res.json();
-    const jobs = data.jobs || [];
-    document.getElementById("summary").textContent =
-      "Downloading " + (data.running || 0) + " of " + (data.limit || 3) + " · Queued " + (data.queued || 0);
-    fillList("running", jobs.filter((job) => job.status === "running"), "Nothing downloading");
-    fillList("queued", jobs.filter((job) => job.status === "queued"), "Nothing queued");
-    const done = jobs.filter((job) => job.status === "done").sort((a, b) => (b.finished || 0) - (a.finished || 0));
-    fillList("done", done, "Nothing completed");
-    fillList("failed", jobs.filter((job) => job.status === "failed"), "Nothing failed");
-  } catch (err) {
-    document.getElementById("summary").textContent = "Could not read downloads";
-  }
-  setTimeout(refresh, 1000);
-}
-refresh();
-</script>
-</body></html>"""
-
 
 
 X_BEARER = (
@@ -4762,23 +4810,55 @@ def fetch_x_videos(query: str, cursor: str) -> dict:
     return {"ok": True, "videos": items, "cursor": next_cursor}
 
 
-def download_x_video(url: str, slug: str) -> dict:
-    folder = DOWNLOAD_DIR / "x"
-    folder.mkdir(parents=True, exist_ok=True)
+def download_x_video(url: str, slug: str, destination: str = "") -> dict:
+    import requests
+
+    folder = resolve_save_dir(destination) if destination else DOWNLOAD_DIR / "x"
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", slug or "video")[:80] or "video"
     dest = folder / f"{safe}.mp4"
+    key = f"x:{safe}"
+    with DOWNLOAD_LOCK:
+        if DOWNLOAD_JOBS.get(key, {}).get("status") == "running":
+            return {"ok": False, "detail": "This video is already downloading"}
+        job = _blank_job("x", safe, str(folder))
+        job.update(status="running", phase="downloading", started=time.time())
+        DOWNLOAD_JOBS[key] = job
+        if key not in DOWNLOAD_ORDER:
+            DOWNLOAD_ORDER.append(key)
+    part = None
+    error = ""
     try:
-        import requests
-        resp = requests.get(url, headers={"user-agent": UA, "referer": "https://x.com/"}, timeout=60, stream=True)
-        if resp.status_code != 200:
-            return {"ok": False, "detail": f"Download failed ({resp.status_code})"}
-        with dest.open("wb") as handle:
-            for chunk in resp.iter_content(1024 * 256):
-                if chunk:
-                    handle.write(chunk)
-    except Exception as exc:
-        return {"ok": False, "detail": str(exc)}
-    return {"ok": True, "output": str(dest)}
+        folder.mkdir(parents=True, exist_ok=True)
+        with requests.get(url, headers={"user-agent": UA, "referer": "https://x.com/"}, timeout=60, stream=True) as resp:
+            if resp.status_code != 200:
+                raise ValueError(f"Download failed (HTTP {resp.status_code})")
+            size = resp.headers.get("Content-Length", "")
+            total = int(size) if size.isdigit() and not resp.headers.get("Content-Encoding") else 0
+            written = 0
+            with tempfile.NamedTemporaryFile(dir=folder, suffix=".part", delete=False) as handle:
+                part = Path(handle.name)
+                for chunk in resp.iter_content(256 * 1024):
+                    written += handle.write(chunk)
+                    with DOWNLOAD_LOCK:
+                        job.update(done=written, total=total)
+            if not written or (total and written != total):
+                raise ValueError("Incomplete X download")
+            part.replace(dest)
+            if folder != DOWNLOAD_DIR / "x":
+                logs = DOWNLOAD_DIR / "x"
+                logs.mkdir(parents=True, exist_ok=True)
+                (logs / f"{safe}.log").write_text(f"Done! Output: {dest}\n", encoding="utf-8")
+    except requests.RequestException as exc:
+        error = f"X download failed ({type(exc).__name__})"
+    except (OSError, ValueError) as exc:
+        error = str(exc)
+    finally:
+        with DOWNLOAD_LOCK:
+            status = "failed" if error else "done"
+            job.update(status=status, phase=status, finished=time.time(), detail=error)
+        if part is not None:
+            part.unlink(missing_ok=True)
+    return {"ok": False, "detail": error} if error else {"ok": True, "output": str(dest)}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -4790,8 +4870,25 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
-        if parsed.path in ("/", "/index.html"):
+        if parsed.path == "/api/drives":
+            self.send_json(200, {"drives": list_drives()})
+            return
+        if parsed.path == "/api/download-settings":
+            self.send_bytes(200, json.dumps(download_settings()).encode(), "application/json", [])
+            return
+        if parsed.path == "/folder-settings.js":
+            self.send_bytes(200, (INDEX_PATH.parent / "folder-settings.js").read_bytes(), "application/javascript", [])
+            return
+        if parsed.path in ("/", "/index.html", "/downloads", "/settings"):
             self.serve_index()
+            return
+        if parsed.path.startswith("/view/"):
+            site_id, slash, _ = parsed.path[len("/view/"):].partition("/")
+            site = site_by_id(site_id)
+            if not slash or not site or not site["enabled"]:
+                self.send_bytes(404, error_page("Unknown viewer page"), "text/html; charset=utf-8", [])
+            else:
+                self.serve_index()
             return
         if parsed.path in ("/favicon.ico", "/favicon.svg"):
             self.serve_favicon()
@@ -4804,9 +4901,6 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/downloads":
             self.send_json(200, downloads_payload())
-            return
-        if parsed.path == "/downloads":
-            self.serve_downloads_page()
             return
         if parsed.path == "/api/folders":
             self.serve_folders()
@@ -4827,6 +4921,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == "/api/download-settings":
+            if not token_ok(self.headers.get("X-Viewer-Token", "")):
+                self.send_json(403, {"detail": "Refresh the viewer and try again"})
+                return
+            try:
+                size = int(self.headers.get("Content-Length") or 0)
+                if not 0 < size <= 64000:
+                    raise ValueError("Invalid settings size")
+                result = save_download_settings(json.loads(self.rfile.read(size)))
+                self.send_json(200, result)
+            except (ValueError, KeyError, TypeError, FetchError, OSError) as exc:
+                self.send_json(400, {"detail": str(exc)})
+            return
         if path == "/api/download":
             self.serve_download(start=True)
             return
@@ -4911,7 +5018,10 @@ class Handler(BaseHTTPRequestHandler):
         if not url.startswith("https://"):
             self.send_json(400, {"ok": False, "detail": "Bad video URL"})
             return
-        self.send_json(200, download_x_video(url, slug))
+        try:
+            self.send_json(200, download_x_video(url, slug, (form.get("folder") or [""])[0]))
+        except FetchError as exc:
+            self.send_json(400, {"ok": False, "detail": str(exc)})
 
 
     def do_OPTIONS(self):
@@ -4945,19 +5055,6 @@ class Handler(BaseHTTPRequestHandler):
         else:
             payload = job_snapshot(site_id, slug)
         self.send_json(200 if payload.get("ok") else 409, payload)
-
-    def serve_downloads_page(self):
-        self.send_bytes(
-            200,
-            render_downloads_page().encode("utf-8"),
-            "text/html; charset=utf-8",
-            [
-                (
-                    "Content-Security-Policy",
-                    "sandbox allow-scripts allow-forms allow-popups allow-downloads",
-                )
-            ],
-        )
 
     def serve_home_more(self):
         length = int(self.headers.get("Content-Length") or "0")
@@ -4995,7 +5092,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(400, {"ok": False, "detail": "That path is too long"})
             return
         try:
-            payload = list_folders(folder)
+            root = (parse_qs(urlparse(self.path).query).get("root") or [""])[0]
+            if root:
+                root = resolve_save_dir(root)
+                if not resolve_save_dir(folder).is_relative_to(root):
+                    raise FetchError("Choose a destination inside the main folder")
+            payload = list_folders(folder, include_all=parse_qs(urlparse(self.path).query).get("all") == ["1"])
+            if root:
+                payload["dirs"] = [item for item in payload["dirs"] if Path(item["path"]).resolve().is_relative_to(root)]
         except FetchError as exc:
             self.send_json(400, {"ok": False, "detail": str(exc)})
             return
@@ -5027,7 +5131,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_bytes(500, body, "text/html; charset=utf-8", [])
             return
         payload = json.dumps(public_sites(), ensure_ascii=False).replace("<", "\\u003c")
-        page = INDEX_PATH.read_text(encoding="utf-8").replace("__SITES_JSON__", payload)
+        page = INDEX_PATH.read_text(encoding="utf-8").replace("__VIEWER_TOKEN__", TOKEN).replace("__SITES_JSON__", payload)
         self.send_bytes(
             200,
             page.encode("utf-8"),
@@ -5249,6 +5353,8 @@ class Handler(BaseHTTPRequestHandler):
                 text = strip_91porn_chrome(text)
             if matched and matched.get("id") == "hanime1":
                 text = strip_hanime_nav(text)
+                if root_domain(final_url) == site:
+                    text = hanime_download_controls(text, final_url, origin)
             slug = video_slug(final_url)
             if matched and matched.get("id") == "91porn" and slug:
                 challenged = is_cloudflare_challenge(status, {}, body) or status >= 400

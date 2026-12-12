@@ -2,6 +2,8 @@
 downloads/
 porn91_session.json
 x_session.json
+download_settings.json
+download_settings.tmp
 ffmpeg/x_session.json
 ffmpeg/*.exe
 __pycache__/
