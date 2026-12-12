@@ -104,10 +104,6 @@ def build_sites():
     missav = root_domain(os.environ.get("MISSAV_DOMAIN", "https://missav.live"))
     jable = root_domain(os.environ.get("JABLE_DOMAIN", "https://jable.tv"))
     supjav = root_domain(os.environ.get("SUPJAV_DOMAIN", "https://supjav.com/zh"))
-    sexkbj = root_domain(os.environ.get("SEXKBJ_DOMAIN", "https://sexkbj.com"))
-    sexbjcam = root_domain(os.environ.get("SEXBJCAM_DOMAIN", "https://sexbjcam.com"))
-    koreanbj = root_domain(os.environ.get("KOREANBJ_DOMAIN", "https://ww1.koreanbj.club"))
-    koreanpornmovie = root_domain(os.environ.get("KOREANPORNMOVIE_DOMAIN", "https://koreanpornmovie.com"))
     hanime1 = root_domain(os.environ.get("HANIME1_DOMAIN", "https://hanime1.me"))
     return [
         {
@@ -143,49 +139,6 @@ def build_sites():
             "page_style": "wordpress",
             "page_size": 24,
             "enabled": bool(supjav),
-        },
-        {
-            "id": "sexkbj",
-            "name": "SexKBJ",
-            "group": "KOREAN",
-            "domain": sexkbj,
-            "home": "/category/korean-bj/",
-            "search": "/?s={query}",
-            "watch": "/{slug}/",
-            "page_style": "wordpress",
-            "enabled": bool(sexkbj),
-        },
-        {
-            "id": "sexbjcam",
-            "name": "SexBJCam",
-            "group": "KOREAN",
-            "domain": sexbjcam,
-            "home": "/",
-            "search": "/?s={query}",
-            "watch": "/{slug}/",
-            "page_style": "wordpress",
-            "enabled": bool(sexbjcam),
-        },
-        {
-            "id": "koreanbj",
-            "name": "KoreanBJ.club",
-            "group": "KOREAN",
-            "domain": koreanbj,
-            "home": "/",
-            "search": "/?s={query}",
-            "watch": "/video/{slug}",
-            "enabled": bool(koreanbj),
-        },
-        {
-            "id": "koreanpornmovie",
-            "name": "KoreanPornMovie",
-            "group": "KOREAN",
-            "domain": koreanpornmovie,
-            "home": "/",
-            "search": "/?s={query}",
-            "watch": "/{slug}/",
-            "page_style": "wordpress",
-            "enabled": bool(koreanpornmovie),
         },
         {
             "id": "hanime1",
@@ -554,10 +507,48 @@ def prepare_html(text: str, base: str, origin: str, token: str, site: str) -> st
     else:
         text = base_tag + text
     entry = site_for_domain(site)
+    if entry and entry.get("id") == "hanime1":
+        text = anchor_hanime_form(text) + HANIME_CLICK_SCRIPT
     if entry and entry.get("id") == "91porn":
         text += AGE_GATE_SCRIPT
     return text
 
+
+HANIME_CLICK_SCRIPT = """
+<script>
+document.addEventListener("click", function (event) {
+  var node = event.target;
+  if (!node || !node.closest || parent === window) return;
+  var link = node.closest("a[href]");
+  var href = link ? (link.href || "") : "";
+  if (!href) {
+    var row = node.closest("[data-href]");
+    href = row ? (row.getAttribute("data-href") || "") : "";
+  }
+  if (!href || href.indexOf("/proxy") < 0) return;
+  var decoded = href;
+  try { decoded = decodeURIComponent(href); } catch (err) {}
+  if (decoded.indexOf("hanime1.me/") < 0) return;
+  event.preventDefault();
+  event.stopPropagation();
+  parent.postMessage({type: "viewer-nav", href: href}, "*");
+}, true);
+document.addEventListener("submit", function (event) {
+  var form = event.target;
+  if (!form || !form.action || parent === window) return;
+  if (String(form.method || "get").toLowerCase() !== "get") return;
+  if (form.action.indexOf("/proxy") < 0) return;
+  event.preventDefault();
+  event.stopPropagation();
+  var url = new URL(form.action, location.href);
+  url.search = "";
+  new FormData(form).forEach(function (value, key) {
+    url.searchParams.append(key, value);
+  });
+  parent.postMessage({type: "viewer-nav", href: url.toString()}, "*");
+}, true);
+</script>
+"""
 
 AGE_GATE_LABELS = ("我已年满18岁", "Yes, I am at least 18 years old", "18 years old")
 _AGE_GATE_HREF_RE = re.compile(
@@ -863,6 +854,200 @@ def extract_cards(text: str):
         })
     return items[:PAGE_SIZE]
 
+
+
+def _drop_div_by_id(text: str, element_id: str) -> str:
+    """Remove one div, including nested divs, by its id."""
+    for needle in (f'id="{element_id}"', f"id='{element_id}'"):
+        idx = text.find(needle)
+        if idx >= 0:
+            break
+    else:
+        return text
+    open_at = text.rfind("<div", 0, idx)
+    if open_at < 0:
+        return text
+    i = open_at
+    depth = 0
+    lower = text.lower()
+    while i < len(text):
+        if lower.startswith("<div", i):
+            depth += 1
+            end = text.find(">", i)
+            if end < 0:
+                return text
+            i = end + 1
+            continue
+        if lower.startswith("</div>", i):
+            depth -= 1
+            i += 6
+            if depth == 0:
+                return text[:open_at] + text[i:]
+            continue
+        i += 1
+    return text
+
+
+def _drop_balanced(text: str, open_at: int, tag: str) -> str:
+    """Remove one element, including nested tags of the same name."""
+    tag = tag.lower()
+    open_token = f"<{tag}"
+    close_token = f"</{tag}>"
+    lower = text.lower()
+    i = open_at
+    depth = 0
+    while i < len(text):
+        if lower.startswith(open_token, i):
+            nxt = i + len(open_token)
+            if nxt >= len(lower) or not lower[nxt].isalnum():
+                depth += 1
+                end = text.find(">", i)
+                if end < 0:
+                    return text
+                i = end + 1
+                continue
+        if lower.startswith(close_token, i):
+            depth -= 1
+            i += len(close_token)
+            if depth == 0:
+                return text[:open_at] + text[i:]
+            continue
+        i += 1
+    return text
+
+
+def _drop_by_class(text: str, class_name: str, tag: str = "div") -> str:
+    pattern = re.compile(
+        rf'<{tag}\b[^>]*\bclass="[^"]*\b{re.escape(class_name)}\b[^"]*"',
+        re.I,
+    )
+    while True:
+        match = pattern.search(text)
+        if not match:
+            return text
+        updated = _drop_balanced(text, match.start(), tag)
+        if updated == text:
+            return text
+        text = updated
+    return text
+
+
+def strip_hanime_nav(text: str) -> str:
+    """Drop the Hanime top bar, logo included. The filter row stays."""
+    text = text or ""
+    text = _drop_div_by_id(text, "main-nav")
+    text = _drop_div_by_id(text, "main-nav-home-mobile")
+    text = re.sub(
+        r'<a\b[^>]*class="[^"]*\bnav-icon\b[^"]*"[^>]*>.*?</a>',
+        "",
+        text,
+        flags=re.I | re.S,
+    )
+    text = re.sub(
+        r'<div style="display: inline-block; position: relative;">\s*'
+        r'<input\b[^>]*\bid="query"[^>]*>.*?</div>\s*</div>',
+        "",
+        text,
+        count=1,
+        flags=re.I | re.S,
+    )
+    text = re.sub(
+        r'<input\b[^>]*\bid="type"[^>]*>',
+        "",
+        text,
+        count=1,
+        flags=re.I,
+    )
+    text = re.sub(
+        r'<div class="dropdown no-select search-nav-opacity scrollable-search-type-button">.*?</div>',
+        "",
+        text,
+        count=1,
+        flags=re.I | re.S,
+    )
+    text = re.sub(
+        r'<div class="home-genre-tabs-wrapper search-type-button"[^>]*>.*?</div>',
+        "",
+        text,
+        count=1,
+        flags=re.I | re.S,
+    )
+    arrow = (
+        '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" '
+        'style="vertical-align:middle;display:inline-block;fill:currentColor;">'
+        '<path d="M7 10l5 5 5-5z"/></svg>'
+    )
+    text = re.sub(
+        r'<(?:i|span)\b[^>]*\bmaterial-icons(?:-outlined)?\b[^>]*>\s*arrow_drop_down\s*</(?:i|span)>',
+        arrow,
+        text,
+        flags=re.I,
+    )
+    text = re.sub(
+        r'<button\b[^>]*\bid="comment-tablink"[^>]*>.*?</button>',
+        "",
+        text,
+        flags=re.I | re.S,
+    )
+    text = _drop_by_class(text, "video-description-panel")
+    text = _drop_by_class(text, "video-buttons-wrapper")
+    return _drop_untitled_previews(text)
+
+
+def _preview_title(block: str) -> str:
+    match = re.search(
+        r'class="[^"]*\bhome-rows-videos-title\b[^"]*"[^>]*>(.*?)</div>',
+        block,
+        re.I | re.S,
+    )
+    if not match:
+        return ""
+    plain = re.sub(r"<[^>]+>", "", match.group(1))
+    return html.unescape(plain).replace("\xa0", " ").strip()
+
+
+def _drop_untitled_previews(text: str) -> str:
+    """Hide a main-page card when its preview has no title text."""
+
+    def keep(match):
+        return match.group(0) if _preview_title(match.group(0)) else ""
+
+    return re.sub(
+        r'<a\b[^>]*>\s*<div\b[^>]*\bhome-rows-videos-div\b.*?</a>',
+        keep,
+        text,
+        flags=re.I | re.S,
+    )
+
+
+def anchor_hanime_form(text: str) -> str:
+    """Keep a GET filter submit on this viewer. The action query would otherwise be replaced."""
+    match = re.search(
+        r'(<form\b[^>]*\bid="hentai-form"[^>]*\baction=)(["\'])(.*?)(\2)',
+        text or "",
+        re.I | re.S,
+    )
+    if not match:
+        return text or ""
+    action = html.unescape(match.group(3))
+    parsed = urlparse(action)
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    token = (qs.get("token") or [""])[0]
+    origin = (qs.get("origin") or [""])[0]
+    target = (qs.get("url") or [""])[0]
+    if parsed.path != "/proxy" or not token or not target:
+        return text
+    bare = urlunparse((parsed.scheme, parsed.netloc, "/proxy", "", "", ""))
+    hidden = (
+        f'<input type="hidden" name="token" value="{html.escape(token, quote=True)}">'
+        f'<input type="hidden" name="origin" value="{html.escape(origin, quote=True)}">'
+        f'<input type="hidden" name="url" value="{html.escape(target, quote=True)}">'
+    )
+    replaced = text[: match.start(3)] + html.escape(bare, quote=True) + text[match.end(3) :]
+    form_end = replaced.find(">", match.start())
+    if form_end < 0:
+        return replaced
+    return replaced[: form_end + 1] + hidden + replaced[form_end + 1 :]
 
 
 def strip_91porn_chrome(text: str) -> str:
@@ -5062,6 +5247,8 @@ class Handler(BaseHTTPRequestHandler):
             matched = site_for_domain(site)
             if matched and matched.get("id") == "91porn":
                 text = strip_91porn_chrome(text)
+            if matched and matched.get("id") == "hanime1":
+                text = strip_hanime_nav(text)
             slug = video_slug(final_url)
             if matched and matched.get("id") == "91porn" and slug:
                 challenged = is_cloudflare_challenge(status, {}, body) or status >= 400

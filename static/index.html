@@ -365,7 +365,28 @@
 
     #loading[hidden],
     #empty[hidden],
+    #back[hidden],
     iframe[hidden] { display: none !important; }
+
+    #back {
+      position: absolute;
+      z-index: 4;
+      top: 14px;
+      left: 14px;
+      width: 40px;
+      height: 40px;
+      display: grid;
+      place-items: center;
+      padding: 0;
+      border: 0;
+      border-radius: 999px;
+      background: rgba(0, 0, 0, 0.78);
+      color: #fff;
+      cursor: pointer;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+    }
+
+    #back:hover { background: rgba(20, 20, 20, 0.92); }
 
     #downloads-panel {
       position: absolute;
@@ -460,6 +481,11 @@
       <p></p>
     </div>
     <div id="loading" hidden>Loading page…</div>
+    <button type="button" id="back" hidden aria-label="Back">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+        <path d="M15.4 5.2 L8.2 12 L15.4 18.8" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </button>
     <section id="x-panel" class="x-panel" hidden>
       <div class="x-head">
         <h2>
@@ -520,6 +546,8 @@
     const empty = document.getElementById("empty");
     const emptyText = empty.querySelector("p");
     const loading = document.getElementById("loading");
+    const backBtn = document.getElementById("back");
+    const pageStack = [];
     let frame = document.getElementById("frame");
     let controller = null;
     let jobsTimer = 0;
@@ -539,7 +567,7 @@
       tabs.appendChild(tab);
     }
 
-    const GROUP_ORDER = ["JAPAN", "KOREAN"];
+    const GROUP_ORDER = ["JAPAN"];
     const groups = {};
     for (const name of GROUP_ORDER) groups[name] = [];
     for (const site of sites) {
@@ -722,6 +750,79 @@
       frame = next;
     }
 
+    let navController = null;
+
+    window.addEventListener("message", (event) => {
+      const data = event.data;
+      if (!data || data.type !== "viewer-nav" || typeof data.href !== "string") return;
+      if (event.origin !== "null" && event.origin !== location.origin) return;
+      let url;
+      try {
+        url = new URL(data.href, location.href);
+      } catch (err) {
+        return;
+      }
+      if (url.origin !== location.origin || url.pathname !== "/proxy") return;
+      const target = url.searchParams.get("url") || "";
+      if (!/^https:\/\/hanime1\.me\//.test(target)) return;
+      openProxied(url.pathname + url.search);
+    });
+
+    function clearPageStack() {
+      pageStack.length = 0;
+      backBtn.hidden = true;
+    }
+
+    backBtn.addEventListener("click", () => {
+      if (navController) navController.abort();
+      const prev = pageStack.pop();
+      backBtn.hidden = pageStack.length === 0;
+      if (!prev) return;
+      showHtml(prev.html);
+      setStatus(prev.status, prev.kind);
+    });
+
+    async function openProxied(path) {
+      if (navController) navController.abort();
+      const mine = new AbortController();
+      navController = mine;
+      button.disabled = true;
+      button.textContent = "Loading";
+      loading.hidden = false;
+      empty.hidden = true;
+      try {
+        const res = await fetch(path, {
+          method: "GET",
+          headers: { "X-Viewer": "document" },
+          signal: mine.signal,
+        });
+        const html = await res.text();
+        if (navController !== mine) return;
+        if (frame.srcdoc) {
+          pageStack.push({
+            html: frame.srcdoc,
+            status: statusEl.textContent,
+            kind: statusEl.dataset.kind || "",
+          });
+        }
+        showHtml(html);
+        backBtn.hidden = pageStack.length === 0;
+        loading.hidden = true;
+        const title = new DOMParser().parseFromString(html, "text/html").querySelector("title");
+        const name = title && title.textContent ? title.textContent.trim() : "Video";
+        setStatus(active.name + " · " + name.slice(0, 80), res.ok ? "ok" : "warn");
+      } catch (err) {
+        if (err.name === "AbortError") return;
+        loading.hidden = true;
+        setStatus(err.message || "Could not open the video", "error");
+      } finally {
+        if (navController === mine) {
+          button.disabled = false;
+          button.textContent = "Search";
+        }
+      }
+    }
+
     function markTabs(downloads) {
       for (const tab of tabs.querySelectorAll("button")) {
         const on = downloads ? tab.id === "downloads-tab" : tab.dataset.id === active.id;
@@ -751,6 +852,7 @@
       const mine = new AbortController();
       controller = mine;
       hideDownloads();
+      clearPageStack();
       const label = active.name;
       if (!active.enabled) {
         empty.hidden = false;
