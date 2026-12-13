@@ -362,8 +362,13 @@ def clean_site_origin(value: str, fallback_url: str) -> str:
 
 
 def _looks_like_media(url: str) -> bool:
-    path = urlparse(url or "").path.lower()
-    return path.endswith((".mp4", ".m3u8", ".m3u", ".ts", ".m4s", ".aac", ".webm", ".key", ".mpd"))
+    parsed = urlparse(url or "")
+    path = parsed.path.lower()
+    if path.endswith((".mp4", ".m3u8", ".m3u", ".ts", ".m4s", ".aac", ".webm", ".key", ".mpd")):
+        return True
+    # Surrit names MPEG-TS segments video0.jpeg, video1.jpeg, and so on.
+    host = (parsed.hostname or "").lower()
+    return host.endswith(".surrit.com") and bool(re.search(r"/video\d+\.jpe?g$", path))
 
 
 def rewrite_m3u8(text: str, base: str, origin: str, token: str, site: str) -> str:
@@ -3177,12 +3182,21 @@ def render_video_page(
     elif site_id in ("jable", "supjav", "91porn"):
         player = f'<div class="player">{cover}</div>'
     else:
-        preview_url = f"https://d.surrit.com/{quote(slug, safe='-_.')}/preview.mp4"
-        preview = to_proxy(preview_url, preview_url, viewer_origin, token, site)
-        player = (
-            f'<div class="player"><video controls playsinline preload="none" '
-            f'src="{html.escape(preview, quote=True)}"{poster}></video></div>'
-        )
+        media_url = player_url if player_url and "preview" not in player_url.lower() else ""
+        if media_url:
+            src = to_proxy(media_url, media_url, viewer_origin, token, site)
+            preload = "none" if ".m3u8" in media_url.lower() else "metadata"
+            player = (
+                f'<div class="player"><video controls playsinline preload="{preload}" '
+                f'src="{html.escape(src, quote=True)}"{poster}></video></div>'
+            )
+        else:
+            preview_url = f"https://d.surrit.com/{quote(slug, safe='-_.')}/preview.mp4"
+            preview = to_proxy(preview_url, preview_url, viewer_origin, token, site)
+            player = (
+                f'<div class="player"><video controls playsinline preload="none" '
+                f'src="{html.escape(preview, quote=True)}"{poster}></video></div>'
+            )
     root = (site or "").rstrip("/")
     home_path = "/"
     for entry in SITES:
@@ -3262,7 +3276,8 @@ document.querySelectorAll("a[data-preview]").forEach((link) => {
             "<script>(function(){var video=document.querySelector('.player video');"
             "if(!video||!window.Hls||!Hls.isSupported())return;"
             "var src=video.getAttribute('src');if(!src)return;video.removeAttribute('src');"
-            "var player=new Hls();player.loadSource(src);player.attachMedia(video);})();</script>"
+            "var player=new Hls({enableWorker:false});"
+            "player.loadSource(src);player.attachMedia(video);})();</script>"
         )
     return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><style>
@@ -4653,6 +4668,11 @@ X_BEARER = (
     "%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
 )
 X_SEARCH_ID = "WcMk5GS1l9BTv_pVWxqS8A"
+X_HISTORY_ID = "H8fbyXUuihgv28taXPRdvA"
+X_HOME_ID = "tj7MjXSJlkhQxs0kVJHQWw"
+X_DETAIL_ID = "JSFuBgYJEe9FMyB4P9XwwA"
+X_UNBOOKMARK_ID = "jTTS9lZmxUq-eYwmY8pHiA"
+X_BOOKMARK_ID = "9559L3Eb62SZndMSVHIeNw"
 X_PAGE_SIZE = 15
 X_SEARCH_FEATURES = {
     "rweb_video_screen_enabled": True,
@@ -4730,7 +4750,21 @@ def x_logged_in() -> bool:
     return bool(data.get("auth_token") and data.get("ct0"))
 
 
-def _x_headers(session: dict) -> dict:
+X_HISTORY_VARIABLES = {
+    "__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider": True,
+    "__relay_internal__pv__replydownvoteenabledrelayprovider": True,
+    "__relay_internal__pv__xclientsfeaturestweetcomponentspostctapostctafetchenabledrelayprovider": True,
+    "__relay_internal__pv__xclientsfeaturestweetcomponentsgrokanalyzepostrelayprovider": True,
+    "__relay_internal__pv__xclientsfeaturestranslationgroktranslatedpostenabledrelayprovider": True,
+    "__relay_internal__pv__xclientsfeaturestranslationnoteautotranslationenabledrelayprovider": True,
+    "__relay_internal__pv__composerv2enabledrelayprovider": True,
+    "__relay_internal__pv__xclientsfeaturestweetliveeventpostcontextliveeventpostcontextenabledrelayprovider": True,
+    "__relay_internal__pv__xclientsfeaturestweetsportspostcontextenabledrelayprovider": True,
+    "__relay_internal__pv__timelineuserbioautotranslationrelayprovider": True,
+}
+
+
+def _x_headers(session: dict, referer: str = "https://x.com/search") -> dict:
     return {
         "authorization": f"Bearer {X_BEARER}",
         "x-csrf-token": session.get("ct0") or "",
@@ -4738,7 +4772,7 @@ def _x_headers(session: dict) -> dict:
         "user-agent": UA,
         "accept": "*/*",
         "content-type": "application/json",
-        "referer": "https://x.com/search",
+        "referer": referer,
         "x-twitter-auth-type": "OAuth2Session",
         "x-twitter-active-user": "yes",
         "x-twitter-client-language": "en",
@@ -4761,46 +4795,90 @@ def _walk_videos(node, found):
             _walk_videos(item, found)
 
 
-def _tweet_cards(payload: dict) -> list:
+def _card_image(result: dict) -> str:
+    values = (((result.get("card") or {}).get("legacy") or {}).get("binding_values") or [])
+    best = ""
+    best_area = -1
+    for item in values:
+        if not isinstance(item, dict):
+            continue
+        image = ((item.get("value") or {}).get("image_value") or {})
+        url = image.get("url") or ""
+        if not isinstance(url, str) or not url.startswith("https://"):
+            continue
+        area = int(image.get("width") or 0) * int(image.get("height") or 0)
+        if area >= best_area:
+            best = url
+            best_area = area
+    return best
+
+
+def _bookmarkable_tweet(result: dict) -> dict:
+    """X rejects bookmarks on a retweet, so use the original post."""
+    if result.get("__typename") == "TweetWithVisibilityResults":
+        result = result.get("tweet") or {}
+    if not isinstance(result, dict):
+        return {}
+    original = (((result.get("legacy") or {}).get("retweeted_status_results") or {}).get("result") or {})
+    if original.get("__typename") == "TweetWithVisibilityResults":
+        original = original.get("tweet") or {}
+    if isinstance(original, dict) and (original.get("rest_id") or (original.get("legacy") or {}).get("id_str")):
+        return original
+    return result
+
+
+def _tweet_cards(payload: dict, timeline_path: tuple = (), require_video: bool = True, limit: int = X_PAGE_SIZE):
     items = []
-    instructions = (
-        (((payload.get("data") or {}).get("search_by_raw_query") or {}).get("search_timeline") or {}).get("timeline") or {}
-    ).get("instructions") or []
+    node = payload.get("data") or {}
+    if timeline_path:
+        for key in timeline_path:
+            node = (node or {}).get(key) or {}
+        instructions = (node.get("timeline") or node).get("instructions") or []
+    else:
+        instructions = (
+            (((node.get("search_by_raw_query") or {}).get("search_timeline") or {}).get("timeline") or {})
+        ).get("instructions") or []
     entries = []
     for inst in instructions:
         entries.extend(inst.get("entries") or [])
     cursor = ""
     for entry in entries:
         content = entry.get("content") or {}
-        if content.get("cursorType") == "Bottom" or content.get("entryType") == "TimelineTimelineCursor":
-            cursor = content.get("value") or cursor
+        if content.get("__typename") == "TimelineTimelineItem" and isinstance(content.get("content"), dict):
+            content = content["content"]
+        cursor_type = content.get("cursorType") or content.get("cursor_type") or ""
+        if content.get("entryType") == "TimelineTimelineCursor" or content.get("__typename") == "TimelineTimelineCursor" or cursor_type:
+            if cursor_type == "Bottom":
+                cursor = content.get("value") or cursor
             continue
-        result = (((content.get("itemContent") or {}).get("tweet_results") or {}).get("result") or {})
-        if result.get("__typename") == "TweetWithVisibilityResults":
-            result = result.get("tweet") or {}
+        item = content.get("itemContent") or content
+        result = ((item.get("tweet_results") or {}).get("result") or {})
+        result = _bookmarkable_tweet(result)
         legacy = result.get("legacy") or {}
+        details = result.get("details") or {}
         urls = []
         _walk_videos(result, urls)
-        if not urls:
+        text = legacy.get("full_text") or legacy.get("text") or details.get("full_text") or ""
+        if require_video and not urls:
+            continue
+        if not text and not urls:
             continue
         core_user = (((result.get("core") or {}).get("user_results") or {}).get("result") or {})
         user = core_user.get("legacy") or {}
         screen = user.get("screen_name") or (core_user.get("core") or {}).get("screen_name") or ""
-        text = legacy.get("full_text") or legacy.get("text") or ""
-        media = ((legacy.get("extended_entities") or {}).get("media") or [{}])[0]
-        thumb = media.get("media_url_https") or media.get("media_url") or ""
-        tweet_id = legacy.get("id_str") or result.get("rest_id") or ""
+        media_list = ((legacy.get("extended_entities") or {}).get("media") or result.get("media_entities2") or [])
+        media = media_list[0] if media_list else {}
+        thumb = media.get("media_url_https") or media.get("media_url") or _card_image(result)
+        tweet_id = result.get("rest_id") or legacy.get("id_str") or ""
         items.append({
             "id": tweet_id,
             "text": text[:180],
             "user": screen,
             "thumb": thumb,
-            "url": urls[0],
+            "url": urls[0] if urls else "",
             "href": f"https://x.com/{screen}/status/{tweet_id}" if screen and tweet_id else "",
         })
-        if len(items) >= X_PAGE_SIZE:
-            break
-    return items, cursor
+    return items[:limit], cursor
 
 
 def fetch_x_videos(query: str, cursor: str) -> dict:
@@ -4846,6 +4924,323 @@ def fetch_x_videos(query: str, cursor: str) -> dict:
     if not items and messages:
         return {"ok": False, "error": messages[0][:180]}
     return {"ok": True, "videos": items, "cursor": next_cursor}
+
+
+def fetch_x_history(cursor: str) -> dict:
+    session = load_x_session()
+    if not session.get("auth_token") or not session.get("ct0"):
+        return {"ok": False, "error": "Not logged in"}
+    variables = {"count": 20, **X_HISTORY_VARIABLES}
+    if cursor:
+        variables["cursor"] = cursor
+    url = f"https://x.com/i/api/graphql/{X_HISTORY_ID}/BookmarkTimeline"
+    body = {
+        "variables": variables,
+        "features": X_SEARCH_FEATURES,
+        "fieldToggles": X_SEARCH_TOGGLES,
+    }
+    try:
+        import requests
+        resp = requests.post(
+            url,
+            headers=_x_headers(session, "https://x.com/i/history"),
+            json=body,
+            timeout=20,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    if resp.status_code == 401:
+        return {"ok": False, "error": "X rejected this session. Paste auth_token and ct0 again."}
+    if resp.status_code != 200:
+        return {"ok": False, "error": f"X returned {resp.status_code}"}
+    try:
+        payload = resp.json()
+    except ValueError:
+        return {"ok": False, "error": "X returned non-JSON"}
+    messages = [
+        str(item.get("message") or "")
+        for item in (payload.get("errors") or [])
+        if isinstance(item, dict)
+    ]
+    if any("Suspended" in message for message in messages):
+        return {"ok": False, "error": "This X account is suspended, so history is blocked."}
+    items, next_cursor = _tweet_cards(
+        payload,
+        ("bookmark_timeline_v2",),
+        require_video=False,
+        limit=20,
+    )
+    if not items and messages:
+        return {"ok": False, "error": messages[0][:180]}
+    return {"ok": True, "posts": items, "cursor": next_cursor, "count": len(items)}
+
+
+def fetch_x_home(cursor: str) -> dict:
+    session = load_x_session()
+    if not session.get("auth_token") or not session.get("ct0"):
+        return {"ok": False, "error": "Not logged in"}
+    variables = {
+        "count": 20,
+        "requestContext": "launch" if not cursor else "ptr",
+        **X_HISTORY_VARIABLES,
+    }
+    if cursor:
+        variables["cursor"] = cursor
+    url = f"https://x.com/i/api/graphql/{X_HOME_ID}/HomeTimeline"
+    body = {
+        "variables": variables,
+        "features": X_SEARCH_FEATURES,
+        "fieldToggles": X_SEARCH_TOGGLES,
+    }
+    try:
+        import requests
+        resp = requests.post(
+            url,
+            headers=_x_headers(session, "https://x.com/home"),
+            json=body,
+            timeout=20,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    if resp.status_code == 401:
+        return {"ok": False, "error": "X rejected this session. Paste auth_token and ct0 again."}
+    if resp.status_code != 200:
+        return {"ok": False, "error": f"X returned {resp.status_code}"}
+    try:
+        payload = resp.json()
+    except ValueError:
+        return {"ok": False, "error": "X returned non-JSON"}
+    messages = [
+        str(item.get("message") or "")
+        for item in (payload.get("errors") or [])
+        if isinstance(item, dict)
+    ]
+    if any("Suspended" in message for message in messages):
+        return {"ok": False, "error": "This X account is suspended, so the home timeline is blocked."}
+    items, next_cursor = _tweet_cards(
+        payload,
+        ("home", "home_timeline_urt"),
+        require_video=False,
+        limit=20,
+    )
+    if not items and messages:
+        return {"ok": False, "error": messages[0][:180]}
+    return {"ok": True, "posts": items, "cursor": next_cursor}
+
+
+def remove_x_bookmark(tweet_id: str) -> dict:
+    if not tweet_id.isdigit() or not 1 <= len(tweet_id) <= 25:
+        return {"ok": False, "error": "Unknown post"}
+    session = load_x_session()
+    if not session.get("auth_token") or not session.get("ct0"):
+        return {"ok": False, "error": "Not logged in"}
+    url = f"https://x.com/i/api/graphql/{X_UNBOOKMARK_ID}/BookmarkDelete"
+    body = {"variables": {"tweetId": tweet_id}, "queryId": X_UNBOOKMARK_ID}
+    try:
+        import requests
+        resp = requests.post(url, headers=_x_headers(session, "https://x.com/i/bookmarks"), json=body, timeout=20)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    if resp.status_code == 401:
+        return {"ok": False, "error": "X rejected this session. Paste auth_token and ct0 again."}
+    if resp.status_code != 200:
+        return {"ok": False, "error": f"X returned {resp.status_code}"}
+    try:
+        payload = resp.json()
+    except ValueError:
+        return {"ok": False, "error": "X returned non-JSON"}
+    if (payload.get("data") or {}).get("tweet_bookmark_delete") == "Done":
+        return {"ok": True}
+    messages = [
+        str(item.get("message") or "")
+        for item in (payload.get("errors") or [])
+        if isinstance(item, dict)
+    ]
+    return {"ok": False, "error": (messages[0][:180] if messages else "Could not remove bookmark")}
+
+
+def add_x_bookmark(tweet_id: str) -> dict:
+    if not tweet_id.isdigit() or not 1 <= len(tweet_id) <= 25:
+        return {"ok": False, "error": "Unknown post"}
+    session = load_x_session()
+    if not session.get("auth_token") or not session.get("ct0"):
+        return {"ok": False, "error": "Not logged in"}
+    url = f"https://x.com/i/api/graphql/{X_BOOKMARK_ID}/BookmarkAdd"
+    body = {"variables": {"tweetId": tweet_id}, "queryId": X_BOOKMARK_ID}
+    try:
+        import requests
+        resp = requests.post(url, headers=_x_headers(session, "https://x.com/home"), json=body, timeout=20)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    if resp.status_code == 401:
+        return {"ok": False, "error": "X rejected this session. Paste auth_token and ct0 again."}
+    if resp.status_code != 200:
+        return {"ok": False, "error": f"X returned {resp.status_code}"}
+    try:
+        payload = resp.json()
+    except ValueError:
+        return {"ok": False, "error": "X returned non-JSON"}
+    if (payload.get("data") or {}).get("tweet_bookmark_put") == "Done":
+        return {"ok": True}
+    messages = [
+        str(item.get("message") or "")
+        for item in (payload.get("errors") or [])
+        if isinstance(item, dict)
+    ]
+    return {"ok": False, "error": (messages[0][:180] if messages else "Could not bookmark")}
+
+
+def _tweet_summary(result: dict) -> dict:
+    if result.get("__typename") == "TweetWithVisibilityResults":
+        result = result.get("tweet") or {}
+    if not isinstance(result, dict):
+        return {}
+    legacy = result.get("legacy") or {}
+    details = result.get("details") or {}
+    text = legacy.get("full_text") or legacy.get("text") or details.get("full_text") or ""
+    urls = []
+    _walk_videos(result, urls)
+    core_user = (((result.get("core") or {}).get("user_results") or {}).get("result") or {})
+    user = core_user.get("legacy") or {}
+    screen = user.get("screen_name") or (core_user.get("core") or {}).get("screen_name") or ""
+    media_list = ((legacy.get("extended_entities") or {}).get("media") or result.get("media_entities2") or [])
+    media = media_list[0] if isinstance(media_list, list) and media_list else {}
+    thumb = ""
+    if isinstance(media, dict):
+        thumb = media.get("media_url_https") or media.get("media_url") or ""
+    thumb = thumb or _card_image(result)
+    return {
+        "id": legacy.get("id_str") or result.get("rest_id") or "",
+        "text": text,
+        "user": screen,
+        "thumb": thumb,
+        "url": urls[0] if urls else "",
+        "reply_to": str(legacy.get("in_reply_to_status_id_str") or ""),
+        "reply_count": int(legacy.get("reply_count") or 0),
+    }
+
+
+def _content_tweet(content: dict) -> dict:
+    item = content.get("itemContent") or content
+    if not isinstance(item, dict):
+        return {}
+    return _tweet_summary(((item.get("tweet_results") or {}).get("result") or {}))
+
+
+def _x_detail_payload(session: dict, tweet_id: str):
+    variables = {
+        "focalTweetId": tweet_id,
+        "rankingMode": "Recency",
+        "includePromotedContent": False,
+        "withCommunity": True,
+        "withQuickPromoteEligibilityTweetFields": True,
+        "withBirdwatchNotes": True,
+        "withVoice": True,
+        "with_rux_injections": False,
+    }
+    url = f"https://x.com/i/api/graphql/{X_DETAIL_ID}/TweetDetail"
+    body = {"variables": variables, "features": X_SEARCH_FEATURES, "fieldToggles": X_SEARCH_TOGGLES}
+    import requests
+    resp = requests.post(url, headers=_x_headers(session, "https://x.com/"), json=body, timeout=20)
+    if resp.status_code == 401:
+        return None, "X rejected this session. Paste auth_token and ct0 again."
+    if resp.status_code != 200:
+        return None, f"X returned {resp.status_code}"
+    try:
+        payload = resp.json()
+    except ValueError:
+        return None, "X returned non-JSON"
+    messages = [
+        str(item.get("message") or "")
+        for item in (payload.get("errors") or [])
+        if isinstance(item, dict)
+    ]
+    if any("Suspended" in message for message in messages):
+        return None, "This X account is suspended, so this post is blocked."
+    return payload, (messages[0][:180] if messages else "")
+
+
+def _thread_nodes(payload: dict) -> list:
+    instructions = (
+        ((payload.get("data") or {}).get("threaded_conversation_with_injections_v2") or {}).get("instructions") or []
+    )
+    nodes = []
+    for inst in instructions:
+        for entry in inst.get("entries") or []:
+            content = entry.get("content") or {}
+            if not isinstance(content, dict):
+                continue
+            if content.get("cursorType") or content.get("__typename") == "TimelineTimelineCursor":
+                continue
+            wrapped_items = content.get("items") or [content]
+            for wrapped in wrapped_items:
+                if not isinstance(wrapped, dict):
+                    continue
+                summary = _content_tweet(wrapped.get("item") or wrapped)
+                if summary.get("id") and (summary.get("text") or summary.get("url")):
+                    nodes.append(summary)
+    return nodes
+
+
+def _nest_comments(nodes: list, parent_id: str, depth: int = 0) -> list:
+    if depth > 4:
+        return []
+    children = []
+    for node in nodes:
+        if node.get("reply_to") != parent_id or node.get("id") == parent_id:
+            continue
+        children.append({
+            "id": node["id"],
+            "user": node["user"],
+            "text": node["text"],
+            "replies": _nest_comments(nodes, node["id"], depth + 1),
+        })
+    return children
+
+
+def fetch_x_post(tweet_id: str) -> dict:
+    if not tweet_id.isdigit() or not 1 <= len(tweet_id) <= 25:
+        return {"ok": False, "error": "Unknown post"}
+    session = load_x_session()
+    if not session.get("auth_token") or not session.get("ct0"):
+        return {"ok": False, "error": "Not logged in"}
+    try:
+        payload, message = _x_detail_payload(session, tweet_id)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    if payload is None:
+        return {"ok": False, "error": message or "This post is not available."}
+    nodes = _thread_nodes(payload)
+    focal = next((node for node in nodes if node.get("id") == tweet_id), None) or (nodes[0] if nodes else {})
+    if not focal:
+        return {"ok": False, "error": message or "This post is not available."}
+    seen = {node["id"] for node in nodes}
+    parents = [
+        node["id"] for node in nodes
+        if node.get("reply_to") == tweet_id and node.get("reply_count", 0) > 0 and node.get("id")
+    ][:20]
+    if parents:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def load_branch(parent_id):
+            try:
+                branch, _error = _x_detail_payload(session, parent_id)
+            except Exception:
+                return []
+            return _thread_nodes(branch) if branch else []
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for branch_nodes in pool.map(load_branch, parents):
+                for node in branch_nodes:
+                    if node.get("id") and node["id"] not in seen:
+                        seen.add(node["id"])
+                        nodes.append(node)
+    comments = _nest_comments(nodes, tweet_id)[:40]
+    return {
+        "ok": True,
+        "post": {key: focal[key] for key in ("id", "text", "user", "thumb", "url")},
+        "comments": comments,
+    }
 
 
 def download_x_video(url: str, slug: str, destination: str = "") -> dict:
@@ -4897,6 +5292,58 @@ def download_x_video(url: str, slug: str, destination: str = "") -> dict:
         if part is not None:
             part.unlink(missing_ok=True)
     return {"ok": False, "detail": error} if error else {"ok": True, "output": str(dest)}
+
+
+def _surrit_host(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host == "surrit.com" or host.endswith(".surrit.com")
+
+
+def _open_browser_stream(target: str, headers: dict):
+    """Surrit rejects the plain HTTP client. A browser TLS fingerprint is accepted."""
+    try:
+        from curl_cffi import requests as browser_requests
+    except ImportError:
+        return None
+    try:
+        return browser_requests.get(
+            target,
+            headers=headers,
+            impersonate="chrome",
+            timeout=60,
+            allow_redirects=True,
+            stream=True,
+        )
+    except Exception:
+        return None
+
+
+def open_media_response(target: str, site: str, range_header: str = ""):
+    headers = {
+        "User-Agent": UA,
+        "Accept": "*/*",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Origin": site,
+        "Referer": site.rstrip("/") + "/",
+    }
+    cookie = _cookie_for_url(target)
+    if cookie:
+        headers["Cookie"] = cookie
+    if range_header:
+        headers["Range"] = range_header
+    if _surrit_host(target):
+        opened = _open_browser_stream(target, headers)
+        if opened is not None:
+            return opened
+    import requests
+
+    return requests.get(
+        target,
+        headers=headers,
+        stream=True,
+        timeout=(8, 60),
+        allow_redirects=True,
+    )
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -4961,6 +5408,30 @@ class Handler(BaseHTTPRequestHandler):
             cursor = (qs.get("cursor") or [""])[0]
             self.send_json(200, fetch_x_videos(query, cursor))
             return
+        if parsed.path == "/api/x/history":
+            qs = parse_qs(parsed.query)
+            cursor = (qs.get("cursor") or [""])[0]
+            self.send_json(200, fetch_x_history(cursor))
+            return
+        if parsed.path == "/api/x/home":
+            qs = parse_qs(parsed.query)
+            cursor = (qs.get("cursor") or [""])[0]
+            self.send_json(200, fetch_x_home(cursor))
+            return
+        if parsed.path == "/api/x/post":
+            qs = parse_qs(parsed.query)
+            tweet_id = (qs.get("id") or [""])[0]
+            self.send_json(200, fetch_x_post(tweet_id))
+            return
+        if parsed.path == "/api/x/media":
+            qs = parse_qs(parsed.query)
+            media = (qs.get("url") or [""])[0]
+            media_host = urlparse(media)
+            if media_host.scheme != "https" or media_host.netloc != "video.twimg.com":
+                self.send_json(400, {"detail": "Unsupported media"})
+                return
+            self.stream_media(media, "https://x.com")
+            return
         self.send_bytes(404, error_page("Not found"), "text/html; charset=utf-8", [])
 
     def do_POST(self):
@@ -4997,6 +5468,22 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/x/download":
             self.serve_x_download()
+            return
+        if path == "/api/x/unbookmark":
+            length = int(self.headers.get("Content-Length") or "0")
+            if length > 2000:
+                self.send_json(400, {"ok": False, "error": "Request is too large"})
+                return
+            form = parse_qs(self.rfile.read(length).decode("utf-8", errors="replace"), keep_blank_values=True)
+            self.send_json(200, remove_x_bookmark((form.get("id") or [""])[0].strip()))
+            return
+        if path == "/api/x/bookmark":
+            length = int(self.headers.get("Content-Length") or "0")
+            if length > 2000:
+                self.send_json(400, {"ok": False, "error": "Request is too large"})
+                return
+            form = parse_qs(self.rfile.read(length).decode("utf-8", errors="replace"), keep_blank_values=True)
+            self.send_json(200, add_x_bookmark((form.get("id") or [""])[0].strip()))
             return
         self.send_bytes(404, error_page("Not found"), "text/html; charset=utf-8", [])
 
@@ -5070,7 +5557,18 @@ class Handler(BaseHTTPRequestHandler):
 
 
     def do_OPTIONS(self):
-        if urlparse(self.path).path not in ("/api/download", "/api/downloads", "/api/folders", "/api/home-more"):
+        path = urlparse(self.path).path
+        if path == "/proxy":
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Range")
+            self.send_header("Access-Control-Max-Age", "86400")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        if path not in ("/api/download", "/api/downloads", "/api/folders", "/api/home-more"):
             self.send_bytes(404, b"", "text/plain", [])
             return
         self.send_response(204)
@@ -5252,33 +5750,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def stream_media(self, target: str, site: str):
         """Stream a full video or playlist. Documents stay on the 20 MB cap."""
-        import requests
-
-        headers = {
-            "User-Agent": UA,
-            "Accept": "*/*",
-            "Accept-Language": "en-US,en;q=0.9",
-            "Origin": site,
-            "Referer": site.rstrip("/") + "/",
-        }
-        cookie = _cookie_for_url(target)
-        if cookie:
-            headers["Cookie"] = cookie
-        if self.headers.get("Range"):
-            headers["Range"] = self.headers.get("Range")
         try:
-            resp = requests.get(
-                target,
-                headers=headers,
-                stream=True,
-                timeout=(8, 60),
-                allow_redirects=True,
-            )
-        except requests.exceptions.RequestException:
+            resp = open_media_response(target, site, self.headers.get("Range") or "")
+        except Exception:
             self.send_bytes(502, error_page("Could not load the video"), "text/html; charset=utf-8", [])
             return
         try:
-            final_url = resp.url or target
+            final_url = str(getattr(resp, "url", "") or target)
             content_type = safe_content_type(resp.headers.get("Content-Type", ""), "application/octet-stream")
             path = urlparse(final_url).path.lower()
             if "mpegurl" in content_type.lower() or path.endswith((".m3u8", ".m3u")):
@@ -5290,21 +5768,29 @@ class Handler(BaseHTTPRequestHandler):
                     if len(raw) > 2 * 1024 * 1024:
                         self.send_bytes(502, error_page("Playlist is too large"), "text/html; charset=utf-8", [])
                         return
+                if b"#EXTM3U" not in raw[:500]:
+                    self.send_bytes(502, error_page("Could not load the video"), "text/html; charset=utf-8", [])
+                    return
                 text = rewrite_m3u8(raw.decode("utf-8", "replace"), final_url, request_origin(self), TOKEN, site)
                 self.send_bytes(
                     200,
                     text.encode("utf-8"),
                     "application/vnd.apple.mpegurl",
-                    [],
+                    [
+                        ("Access-Control-Allow-Origin", "*"),
+                        ("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges"),
+                    ],
                 )
                 return
             status = resp.status_code if resp.status_code else 200
-            length = resp.headers.get("Content-Length") or ""
+            length = str(resp.headers.get("Content-Length") or "")
             content_range = (resp.headers.get("Content-Range") or "").replace("\r", "").replace("\n", "")
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Cache-Control", "no-store")
             self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges")
             self.send_header("X-Content-Type-Options", "nosniff")
             if length.isdigit():
                 self.send_header("Content-Length", length)
@@ -5447,6 +5933,7 @@ class Handler(BaseHTTPRequestHandler):
                     facts,
                     side,
                     bottom,
+                    playlist,
                 )
                 headers = [(key, value) for key, value in headers if key != "X-Body-Kind"]
                 headers.append(("X-Body-Kind", "video"))

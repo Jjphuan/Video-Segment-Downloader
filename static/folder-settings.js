@@ -31,7 +31,24 @@ async function updateFavourite(action, profile) {
   await migrateBrowserFavourites();
   const result = await requestFavourite(action, profile);
   if (action !== "read") favouriteUpdates?.postMessage("changed");
+  if (action === "add" || action === "remove") showFavouriteToast(action, profile);
   return result;
+}
+let favouriteToastTimer = 0;
+function showFavouriteToast(action, profile) {
+  const video = String(profile?.path || "").startsWith("/watch?");
+  let toast = document.getElementById("favourite-toast");
+  if (!toast) {
+    toast = document.createElement("div");
+    toast.id = "favourite-toast";
+    toast.setAttribute("role", "status");
+    document.body.appendChild(toast);
+  }
+  toast.dataset.action = action;
+  toast.textContent = (action === "add" ? "Added favourite " : "Removed favourite ") + (video ? "video" : "user");
+  toast.hidden = false;
+  clearTimeout(favouriteToastTimer);
+  favouriteToastTimer = setTimeout(() => { toast.hidden = true; }, 2400);
 }
 function filterSettings() {
   if (!document.getElementById("creator-favourites").hidden) return renderCreatorFavourites();

@@ -179,12 +179,112 @@
     .x-form, .x-tools { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
     .x-form input, .x-tools input { height: 36px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line); background: #121722; color: var(--text); }
     .x-form button, .x-tools button, .x-card button { height: 36px; padding: 0 12px; border: 0; border-radius: 8px; background: #243044; color: white; cursor: pointer; font: inherit; font-weight: 650; }
+    #x-modes button[aria-selected="true"] { background: #1d4ed8; }
+    #x-history-note[hidden] { display: none; }
     .x-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
-    .x-card { background: #141a24; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; display: flex; flex-direction: column; }
-    .x-card img { width: 100%; height: 130px; object-fit: cover; background: #0c1017; }
-    .x-card .body { padding: 10px; display: grid; gap: 6px; }
+    .x-card { position: relative; background: #141a24; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; display: flex; flex-direction: column; }
+    .x-card .preview { position: relative; }
+    .x-card .bookmark, #x-bookmark {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      z-index: 1;
+      height: 32px;
+      padding: 0 10px;
+      border: 0;
+      border-radius: 8px;
+      background: rgba(12, 16, 23, 0.88);
+      color: white;
+      cursor: pointer;
+      font: inherit;
+      font-size: 12px;
+      font-weight: 650;
+    }
+    .x-card .bookmark[aria-pressed="true"], #x-bookmark[aria-pressed="true"] { background: #1d4ed8; }
+    .x-card.is-video { height: 360px; }
+    .x-card img { width: 100%; height: 130px; object-fit: cover; background: #0c1017; flex-shrink: 0; }
+    .x-card .body { padding: 10px; display: flex; flex-direction: column; gap: 6px; flex: 1; min-height: 0; }
+    .x-card.is-video .body { flex: 1; }
     .x-card .user { color: var(--muted); font-size: 12px; }
-    .x-card .text { font-size: 13px; line-height: 1.35; min-height: 34px; }
+    .x-card .text { font-size: 13px; line-height: 1.35; min-height: 34px; overflow-wrap: anywhere; }
+    .x-card.is-video .text { flex: 1; min-height: 0; overflow: hidden; }
+    .x-card a { color: #8eb4ff; font-size: 13px; font-weight: 650; }
+    .x-card .foot { margin-top: auto; display: grid; grid-template-columns: 1fr 1fr; gap: 6px; flex-shrink: 0; }
+    .x-card .foot button { width: 100%; }
+    #x-detail-download { height: 36px; padding: 0 12px; border: 0; border-radius: 8px; background: #243044; color: white; cursor: pointer; font: inherit; font-weight: 650; }
+    #x-detail[hidden] { display: none; }
+    #x-panel:not([hidden]):has(#x-detail:not([hidden])) { display: flex; flex-direction: column; overflow: hidden; }
+    #x-detail:not([hidden]) {
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+      width: 100%;
+      max-width: none;
+      display: grid;
+      grid-template-columns: calc(60% - 12px) calc(40% - 8px);
+      column-gap: 20px;
+      align-items: stretch;
+    }
+    #x-watch { display: grid; gap: 12px; min-width: 0; min-height: 0; overflow: auto; align-content: start; }
+    #x-code-side { min-width: 0; min-height: 0; display: flex; overflow: hidden; }
+    #code-window { position: relative; flex: 1; width: 100%; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 8px; padding: 12px; background: #141a24; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+    #code-window .row { display: flex; gap: 6px; min-width: 0; }
+    #code-window select, #code-window input { height: 34px; border-radius: 8px; border: 1px solid var(--line); background: #121722; color: var(--text); font: inherit; }
+    #code-window select { padding: 0 8px; }
+    #code-window input { flex: 1; min-width: 0; padding: 0 8px; }
+    #code-window button[type="submit"], #code-back { height: 34px; padding: 0 12px; border: 0; border-radius: 8px; background: #243044; color: white; cursor: pointer; font: inherit; font-weight: 650; }
+    #code-back[hidden] { display: none; }
+    #code-status { margin: 0; color: var(--muted); font-size: 12px; }
+    #code-frame {
+      position: relative;
+      inset: auto;
+      flex: 1 1 auto;
+      width: 100%;
+      height: auto;
+      min-width: 0;
+      min-height: 0;
+      border: 0;
+      border-radius: 8px;
+      background: #0c0e13;
+    }
+    #x-player, #x-detail-image { width: 100%; max-height: 480px; background: #000; border-radius: 10px; object-fit: contain; }
+    #x-preview { position: relative; }
+    #x-preview:has(#x-bookmark:not([hidden])) { min-height: 48px; }
+    #x-detail-title { margin: 0; font-size: 16px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; }
+    #x-detail-user { color: var(--muted); font-size: 13px; }
+    #x-modal {
+      position: fixed;
+      inset: 0;
+      z-index: 30;
+      box-sizing: border-box;
+      padding: 28px;
+      background: rgba(6, 8, 12, 0.72);
+    }
+    #x-modal[hidden] { display: none; }
+    #x-modal:not([hidden]) { display: flex; }
+    #x-modal-sheet {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      width: min(1180px, 100%);
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      box-shadow: 0 24px 80px rgba(0, 0, 0, 0.45);
+      overflow: hidden;
+    }
+    #x-modal-bar { display: flex; justify-content: flex-end; padding: 10px 12px 0; flex-shrink: 0; }
+    #x-modal-close { height: 34px; padding: 0 12px; border: 0; border-radius: 8px; background: #243044; color: white; cursor: pointer; font: inherit; font-weight: 650; }
+    #x-modal #x-detail:not([hidden]) { padding: 12px 16px 16px; }
+    #x-comments { display: grid; gap: 0; }
+    .x-comment { padding: 12px 0; border-top: 1px solid var(--line); display: grid; gap: 4px; }
+    .x-comment .user { color: var(--muted); font-size: 12px; }
+    .x-comment .text { font-size: 14px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .x-comment .replies { margin: 4px 0 0 14px; padding-left: 12px; border-left: 2px solid var(--line); }
+    .x-comment .replies .x-comment { border-top: 0; padding: 8px 0; }
     .x-note { color: var(--muted); font-size: 13px; margin: 0 0 12px; }
     .dropdown .empty {
       padding: 6px 12px;
@@ -511,6 +611,21 @@
     #folder-options { display: grid; gap: 8px; margin-bottom: 12px; }
     #folder-dialog button { cursor: pointer; overflow-wrap: anywhere; text-align: left; }
     #folder-location { overflow-wrap: anywhere; }
+    #favourite-toast {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      z-index: 40;
+      padding: 12px 16px;
+      border-radius: 10px;
+      color: #fff;
+      background: #1f8a4c;
+      font: 600 14px/1.3 "Segoe UI", system-ui, sans-serif;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+      pointer-events: none;
+    }
+    #favourite-toast[data-action="remove"] { background: #c62828; }
+    #favourite-toast[hidden] { display: none !important; }
   </style>
 </head>
 <body>
@@ -603,7 +718,7 @@
       <div class="x-head">
         <h2>
           <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg>
-          X Videos
+          X
         </h2>
         <button type="button" id="x-logout" hidden>Log out</button>
       </div>
@@ -616,16 +731,56 @@
         </form>
       </div>
       <div id="x-list" hidden>
-        <form class="x-tools" id="x-search-form">
-          <input id="x-query" value="filter:videos" placeholder="Search videos">
-          <button type="submit">Search</button>
-        </form>
+        <div class="x-tools" id="x-modes">
+          <button type="button" id="x-history" aria-selected="true">History</button>
+          <button type="button" id="x-search-mode" aria-selected="false">Home</button>
+        </div>
+        <p class="x-note" id="x-history-note">Posts from your account history at x.com/i/history.</p>
         <div class="x-grid" id="x-grid"></div>
         <div class="x-tools">
-          <button type="button" id="x-more" hidden>Next 15</button>
+          <button type="button" id="x-more" hidden>Next</button>
         </div>
       </div>
+      <div id="x-detail" hidden>
+        <div id="x-watch">
+          <div id="x-preview">
+            <button type="button" id="x-bookmark" hidden>Bookmark</button>
+            <video id="x-player" controls playsinline hidden></video>
+            <img id="x-detail-image" alt="" hidden>
+          </div>
+          <h3 id="x-detail-title"></h3>
+          <div id="x-detail-user"></div>
+          <div>
+            <button type="button" id="x-detail-download" hidden>Download</button>
+          </div>
+          <h3>Comments</h3>
+          <div id="x-comments"></div>
+        </div>
+        <aside id="x-code-side">
+          <div id="code-window">
+            <form id="code-form" class="row">
+              <button type="button" id="code-back" hidden>Back</button>
+              <select id="code-site" aria-label="Site">
+                <option value="missav">MISSAV</option>
+                <option value="jable">JABLE</option>
+                <option value="supjav">SUPJAV</option>
+              </select>
+              <input id="code-query" placeholder="Search" autocomplete="off">
+              <button type="submit">Search</button>
+            </form>
+            <p id="code-status"></p>
+            <iframe id="code-frame" title="Code search" hidden sandbox="allow-scripts allow-forms allow-popups allow-downloads" referrerpolicy="no-referrer"></iframe>
+          </div>
+        </aside>
+      </div>
     </section>
+    <div id="x-modal" hidden>
+      <div id="x-modal-sheet" role="dialog" aria-modal="true" aria-labelledby="x-detail-title">
+        <div id="x-modal-bar">
+          <button type="button" id="x-modal-close">Close</button>
+        </div>
+      </div>
+    </div>
     <section id="downloads-panel" hidden>
       <div class="dl-head">
         <div id="download-summary">Downloads</div>
@@ -774,6 +929,9 @@
     const xGrid = document.getElementById("x-grid");
     const xMore = document.getElementById("x-more");
     let xCursor = "";
+    let xMode = "history";
+    let xLoad = 0;
+    let xPostLoad = 0;
 
     function showX(loggedIn) {
       downloadsPanel.hidden = true;
@@ -783,11 +941,12 @@
       xPanel.hidden = false;
       xLogin.hidden = loggedIn;
       xList.hidden = !loggedIn;
-      document.getElementById("x-logout").hidden = !loggedIn;
-      xTab.setAttribute("aria-selected", "true");
-      for (const tab of tabs.querySelectorAll("button")) {
-        if (tab !== xTab) tab.setAttribute("aria-selected", "false");
+      if (!loggedIn) {
+        stopXPlayer();
+        document.getElementById("x-detail").hidden = true;
       }
+      document.getElementById("x-logout").hidden = !loggedIn;
+      markTabs("x");
     }
 
     async function openX() {
@@ -798,53 +957,340 @@
         const data = await res.json();
         if (controller !== mine) return;
         showX(!!data.logged_in);
-        if (data.logged_in) loadXVideos(false);
+        const postId = new URLSearchParams(location.search).get("post") || "";
+        if (data.logged_in && /^\d{1,25}$/.test(postId)) loadXPost(postId);
+        else if (data.logged_in) showXList();
       } catch (err) {
         if (!mine.signal.aborted) setStatus("Could not open X", "error");
       }
     }
 
-    async function loadXVideos(more) {
-      const query = document.getElementById("x-query").value.trim() || "filter:videos";
-      const params = new URLSearchParams({ q: query });
-      if (more && xCursor) params.set("cursor", xCursor);
-      const res = await fetch("/api/x/videos?" + params);
+    function setXMode(mode) {
+      closeXPostModal();
+      xMode = mode;
+      xCursor = "";
+      document.getElementById("x-history").setAttribute("aria-selected", mode === "history" ? "true" : "false");
+      document.getElementById("x-search-mode").setAttribute("aria-selected", mode === "home" ? "true" : "false");
+      const note = document.getElementById("x-history-note");
+      note.hidden = false;
+      note.textContent = mode === "history"
+        ? "Posts from your account history at x.com/i/history."
+        : "Posts from your home timeline.";
+      loadX(false);
+    }
+
+    const xBookmarks = new Set();
+
+    function xBookmarkButton(id) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "bookmark";
+      button.dataset.bookmark = id;
+      paintXBookmark(button, xBookmarks.has(id));
+      button.addEventListener("click", (event) => {
+        event.stopPropagation();
+        toggleXBookmark(id);
+      });
+      return button;
+    }
+
+    function paintXBookmark(button, saved) {
+      button.setAttribute("aria-pressed", String(saved));
+      button.textContent = saved ? "Bookmarked" : "Bookmark";
+      button.disabled = false;
+    }
+
+    function syncXBookmark(id) {
+      const saved = xBookmarks.has(id);
+      for (const button of document.querySelectorAll("[data-bookmark='" + id + "']")) paintXBookmark(button, saved);
+    }
+
+    async function toggleXBookmark(id) {
+      const saved = xBookmarks.has(id);
+      for (const button of document.querySelectorAll("[data-bookmark='" + id + "']")) button.disabled = true;
+      const res = await fetch(saved ? "/api/x/unbookmark" : "/api/x/bookmark", {
+        method: "POST",
+        body: new URLSearchParams({ id }),
+      });
       const data = await res.json();
       if (!data.ok) {
-        xGrid.innerHTML = "";
-        const note = document.createElement("p");
-        note.className = "x-note";
-        note.textContent = data.error || "Could not load videos.";
-        xGrid.appendChild(note);
+        syncXBookmark(id);
+        setStatus(data.error || "Could not update bookmark", "error");
         return;
       }
-      if (!more) xGrid.innerHTML = "";
-      xCursor = data.cursor || "";
-      xMore.hidden = !xCursor;
-      for (const video of data.videos || []) {
+      if (saved) xBookmarks.delete(id);
+      else xBookmarks.add(id);
+      syncXBookmark(id);
+      setStatus(saved ? "Removed bookmark" : "Added bookmark", saved ? "bad" : "ok");
+    }
+
+    function renderXCards(items) {
+      for (const item of items || []) {
         const card = document.createElement("article");
         card.className = "x-card";
-        if (video.thumb) {
+        if (item.thumb) {
+          const preview = document.createElement("div");
+          preview.className = "preview";
           const img = document.createElement("img");
-          img.src = video.thumb;
+          img.src = item.thumb;
           img.alt = "";
-          card.appendChild(img);
+          preview.appendChild(img);
+          card.appendChild(preview);
+        }
+        if (xMode === "home" && item.id) {
+          const save = xBookmarkButton(item.id);
+          const preview = card.querySelector(".preview");
+          (preview || card).appendChild(save);
         }
         const body = document.createElement("div");
         body.className = "body";
         const user = document.createElement("div");
         user.className = "user";
-        user.textContent = video.user ? "@" + video.user : "X";
+        user.textContent = item.user ? "@" + item.user : "X";
         const textEl = document.createElement("div");
         textEl.className = "text";
-        textEl.textContent = video.text || "";
-        const button = document.createElement("button");
-        button.type = "button";
-        button.textContent = "Download";
-        button.addEventListener("click", () => downloadX(video));
-        body.append(user, textEl, button);
+        textEl.dataset.full = item.text || "";
+        textEl.textContent = item.text || "";
+        body.append(user, textEl);
+        const foot = document.createElement("div");
+        foot.className = "foot";
+        if (item.id) {
+          const view = document.createElement("button");
+          view.type = "button";
+          view.textContent = "View";
+          view.addEventListener("click", () => {
+            if (xMode === "home") {
+              openXPostModal(item.id);
+              return;
+            }
+            const params = new URLSearchParams({ panel: "x", post: item.id });
+            navigate("/?" + params);
+          });
+          foot.appendChild(view);
+        }
+        if (item.href) {
+          const openPost = document.createElement("button");
+          openPost.type = "button";
+          openPost.textContent = "Post";
+          openPost.addEventListener("click", () => window.open(item.href, "_blank", "noopener"));
+          foot.appendChild(openPost);
+        }
+        if (item.url) {
+          card.classList.add("is-video");
+          const button = document.createElement("button");
+          button.type = "button";
+          button.textContent = "Download";
+          button.addEventListener("click", () => downloadX(item));
+          foot.appendChild(button);
+        }
+        if (xMode === "history" && item.id) {
+          const remove = document.createElement("button");
+          remove.type = "button";
+          remove.textContent = "Remove";
+          remove.addEventListener("click", () => removeXBookmark(item.id, card));
+          foot.appendChild(remove);
+        }
+        if (foot.childElementCount) body.appendChild(foot);
         card.appendChild(body);
         xGrid.appendChild(card);
+      }
+      requestAnimationFrame(clipVideoCards);
+    }
+
+    async function removeXBookmark(id, card) {
+      const res = await fetch("/api/x/unbookmark", { method: "POST", body: new URLSearchParams({ id }) });
+      const data = await res.json();
+      if (!data.ok) {
+        setStatus(data.error || "Could not remove bookmark", "bad");
+        return;
+      }
+      card.remove();
+      setStatus("Removed bookmark", "ok");
+    }
+
+    function clipVideoCards() {
+      for (const textEl of xGrid.querySelectorAll(".x-card.is-video .text")) {
+        const full = textEl.dataset.full || "";
+        textEl.textContent = full;
+        if (!full || textEl.clientHeight < 8) continue;
+        if (textEl.scrollHeight <= textEl.clientHeight + 1) continue;
+        let low = 0;
+        let high = full.length;
+        while (low < high) {
+          const mid = Math.ceil((low + high) / 2);
+          textEl.textContent = full.slice(0, mid).trimEnd() + "....";
+          if (textEl.scrollHeight > textEl.clientHeight + 1) high = mid - 1;
+          else low = mid;
+        }
+        textEl.textContent = full.slice(0, low).trimEnd() + "....";
+      }
+    }
+    window.addEventListener("resize", () => requestAnimationFrame(clipVideoCards));
+
+    function stopXPlayer() {
+      const player = document.getElementById("x-player");
+      player.pause();
+      player.removeAttribute("src");
+      player.load();
+      player.hidden = true;
+    }
+
+    function showXList() {
+      closeXPostModal();
+      stopXPlayer();
+      document.getElementById("x-detail").hidden = true;
+      document.getElementById("x-list").hidden = false;
+      loadX(false);
+    }
+
+    function openXPostModal(tweetId) {
+      document.getElementById("x-modal-sheet").appendChild(document.getElementById("x-detail"));
+      document.getElementById("x-modal").hidden = false;
+      loadXPost(tweetId, true);
+    }
+
+    function closeXPostModal() {
+      const modal = document.getElementById("x-modal");
+      if (!modal || modal.hidden) return;
+      stopXPlayer();
+      const detail = document.getElementById("x-detail");
+      detail.hidden = true;
+      xPanel.appendChild(detail);
+      modal.hidden = true;
+      xPostLoad++;
+    }
+
+    async function loadXPost(tweetId, asModal) {
+      const load = ++xPostLoad;
+      stopXPlayer();
+      if (!asModal) document.getElementById("x-list").hidden = true;
+      const detail = document.getElementById("x-detail");
+      const title = document.getElementById("x-detail-title");
+      const user = document.getElementById("x-detail-user");
+      const comments = document.getElementById("x-comments");
+      const image = document.getElementById("x-detail-image");
+      const download = document.getElementById("x-detail-download");
+      const bookmark = document.getElementById("x-bookmark");
+      detail.hidden = false;
+      title.textContent = "Loading…";
+      user.textContent = "";
+      comments.innerHTML = "";
+      image.hidden = true;
+      image.removeAttribute("src");
+      download.hidden = true;
+      bookmark.hidden = !asModal;
+      bookmark.dataset.bookmark = tweetId;
+      paintXBookmark(bookmark, xBookmarks.has(tweetId));
+      const res = await fetch("/api/x/post?id=" + encodeURIComponent(tweetId));
+      const data = await res.json();
+      if (load !== xPostLoad) return;
+      if (!data.ok) {
+        title.textContent = data.error || "Could not open this post.";
+        return;
+      }
+      const post = data.post || {};
+      title.textContent = post.text || "Post";
+      user.textContent = post.user ? "@" + post.user : "";
+      const player = document.getElementById("x-player");
+      if (post.url) {
+        player.poster = post.thumb || "";
+        player.src = "/api/x/media?url=" + encodeURIComponent(post.url);
+        player.hidden = false;
+        download.hidden = false;
+        download.onclick = () => downloadX(post);
+      } else if (post.thumb) {
+        image.src = post.thumb;
+        image.hidden = false;
+      }
+      const rows = data.comments || [];
+      if (!rows.length) {
+        const note = document.createElement("p");
+        note.className = "x-note";
+        note.textContent = "No comments.";
+        comments.appendChild(note);
+        return;
+      }
+      function addComments(parent, list) {
+        for (const comment of list || []) {
+          const row = document.createElement("article");
+          row.className = "x-comment";
+          const who = document.createElement("div");
+          who.className = "user";
+          who.textContent = comment.user ? "@" + comment.user : "X";
+          const text = document.createElement("div");
+          text.className = "text";
+          text.textContent = comment.text || "";
+          row.append(who, text);
+          if (comment.replies && comment.replies.length) {
+            const nest = document.createElement("div");
+            nest.className = "replies";
+            addComments(nest, comment.replies);
+            row.appendChild(nest);
+          }
+          parent.appendChild(row);
+        }
+      }
+      addComments(comments, rows);
+    }
+
+    async function loadX(more) {
+      if (xMode === "history") await loadXHistory(more);
+      else await loadXHome(more);
+    }
+
+    async function loadXHistory(more) {
+      const load = ++xLoad;
+      const params = new URLSearchParams();
+      if (more && xCursor) params.set("cursor", xCursor);
+      const res = await fetch("/api/x/history?" + params);
+      const data = await res.json();
+      if (load !== xLoad) return;
+      if (!data.ok) {
+        xGrid.innerHTML = "";
+        const note = document.createElement("p");
+        note.className = "x-note";
+        note.textContent = data.error || "Could not load history.";
+        xGrid.appendChild(note);
+        xMore.hidden = true;
+        return;
+      }
+      if (!more) xGrid.innerHTML = "";
+      xCursor = data.cursor || "";
+      xMore.hidden = !xCursor;
+      renderXCards(data.posts);
+      if (!more && !(data.posts || []).length) {
+        const note = document.createElement("p");
+        note.className = "x-note";
+        note.textContent = "No posts in your history yet.";
+        xGrid.appendChild(note);
+      }
+    }
+
+    async function loadXHome(more) {
+      const load = ++xLoad;
+      const params = new URLSearchParams();
+      if (more && xCursor) params.set("cursor", xCursor);
+      const res = await fetch("/api/x/home?" + params);
+      const data = await res.json();
+      if (load !== xLoad) return;
+      if (!data.ok) {
+        xGrid.innerHTML = "";
+        const note = document.createElement("p");
+        note.className = "x-note";
+        note.textContent = data.error || "Could not load the home timeline.";
+        xGrid.appendChild(note);
+        xMore.hidden = true;
+        return;
+      }
+      if (!more) xGrid.innerHTML = "";
+      xCursor = data.cursor || "";
+      xMore.hidden = !xCursor;
+      renderXCards(data.posts);
+      if (!more && !(data.posts || []).length) {
+        const note = document.createElement("p");
+        note.className = "x-note";
+        note.textContent = "No posts on your home timeline yet.";
+        xGrid.appendChild(note);
       }
     }
 
@@ -867,18 +1313,23 @@
         return;
       }
       showX(true);
-      loadXVideos(false);
+      loadX(false);
     });
     document.getElementById("x-logout").addEventListener("click", async () => {
       await fetch("/api/x/logout", { method: "POST" });
       showX(false);
     });
-    document.getElementById("x-search-form").addEventListener("submit", (event) => {
-      event.preventDefault();
-      xCursor = "";
-      loadXVideos(false);
+    document.getElementById("x-bookmark").addEventListener("click", () => {
+      const id = document.getElementById("x-bookmark").dataset.bookmark;
+      if (id) toggleXBookmark(id);
     });
-    xMore.addEventListener("click", () => loadXVideos(true));
+    document.getElementById("x-modal-close").addEventListener("click", closeXPostModal);
+    document.getElementById("x-modal").addEventListener("click", (event) => {
+      if (event.target.id === "x-modal") closeXPostModal();
+    });
+    document.getElementById("x-history").addEventListener("click", () => setXMode("history"));
+    document.getElementById("x-search-mode").addEventListener("click", () => setXMode("home"));
+    xMore.addEventListener("click", () => loadX(true));
 
 
     function setStatus(text, kind) {
@@ -1017,8 +1468,65 @@
       frame = next;
     }
 
+    let codeFrame = document.getElementById("code-frame");
+    let codeSite = null;
+    let codeStack = [];
+
+    function updateCodeBack() {
+      document.getElementById("code-back").hidden = codeStack.length < 2;
+    }
+
+    function showCodeHtml(html, site) {
+      codeSite = site;
+      const next = codeFrame.cloneNode(false);
+      next.hidden = false;
+      const args = JSON.stringify([location.origin, site.domain, site.id]).replace(/</g, "\\u003c");
+      next.srcdoc = html + "<script>(" + connectPageLinks.toString() + ")(..." + args + ")<\/script>";
+      codeFrame.replaceWith(next);
+      codeFrame = next;
+    }
+
+    async function loadCodePage(site, query, target, replace) {
+      const status = document.getElementById("code-status");
+      status.textContent = target ? "Opening…" : "Searching " + site.name + "…";
+      const params = target
+        ? new URLSearchParams({ token: viewerToken, origin: site.domain, url: target })
+        : new URLSearchParams({ site: site.id, page: "1", q: query });
+      const res = await fetch((target ? "/proxy?" : "/api/open?") + params, { headers: { "X-Viewer": "document" } });
+      const html = await res.text();
+      const entry = { site, html };
+      codeStack = replace ? [entry] : codeStack.concat(entry).slice(-12);
+      showCodeHtml(html, site);
+      updateCodeBack();
+      status.textContent = "";
+    }
+
+    function codeBack() {
+      if (codeStack.length < 2) return;
+      codeStack.pop();
+      const previous = codeStack[codeStack.length - 1];
+      showCodeHtml(previous.html, previous.site);
+      updateCodeBack();
+    }
+
+    document.getElementById("code-back").addEventListener("click", codeBack);
+
+    document.getElementById("code-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const site = sites.find(item => item.id === document.getElementById("code-site").value);
+      const query = document.getElementById("code-query").value.trim();
+      if (!site || !site.domain || !query) return;
+      try {
+        await loadCodePage(site, query, "", true);
+      } catch (err) {
+        document.getElementById("code-status").textContent = "Could not search.";
+      }
+    });
+
     window.addEventListener("message", (event) => {
-      if (event.source !== frame.contentWindow || frame.hidden || event.origin !== "null") return;
+      const fromMain = event.source === frame.contentWindow && !frame.hidden;
+      const fromCode = event.source === codeFrame.contentWindow && !codeFrame.hidden;
+      if ((!fromMain && !fromCode) || event.origin !== "null") return;
       const data = event.data;
       if (data?.type === "favourite-states" && event.ports[0] && active.id === "hanime1" && Array.isArray(data.paths)) {
         const port = event.ports[0];
@@ -1043,6 +1551,13 @@
       if (data?.type !== "viewer-nav" || typeof data.href !== "string") return;
       let target;
       try { target = new URL(data.href); } catch { return; }
+      if (fromCode) {
+        if (!codeSite || target.origin !== codeSite.domain) return;
+        loadCodePage(codeSite, "", target.href).catch(() => {
+          document.getElementById("code-status").textContent = "Could not open that result.";
+        });
+        return;
+      }
       if (target.origin !== active.domain) return;
       navigate("/view/" + active.id + target.pathname + target.search + target.hash);
     });
@@ -1074,19 +1589,26 @@
 
     function navigatePanel(panel) {
       if (panel === "downloads") return navigate("/downloads?" + new URLSearchParams({ site: active.id }));
+      if (panel === "x") return navigate("/?panel=x");
       navigate("/?" + new URLSearchParams({ site: active.id, panel }));
     }
 
     backBtn.addEventListener("click", () => history.back());
     window.addEventListener("popstate", renderLocation);
 
-    function markTabs(downloads) {
+    function markTabs(mode) {
+      const downloads = mode === true || mode === "downloads";
+      const x = mode === "x";
       for (const tab of tabs.querySelectorAll("button")) {
-        const on = location.pathname !== "/settings" && (downloads ? tab.id === "downloads-tab" : tab.dataset.id === active.id);
+        const on = location.pathname !== "/settings" && (
+          downloads ? tab.id === "downloads-tab" :
+          x ? tab.id === "x-tab" :
+          tab.dataset.id === active.id
+        );
         tab.setAttribute("aria-selected", on ? "true" : "false");
       }
       for (const group of tabs.querySelectorAll(".tab-group")) {
-        const has = !downloads && !!group.querySelector('button[aria-selected="true"]');
+        const has = !downloads && !x && !!group.querySelector('button[aria-selected="true"]');
         const main = group.querySelector(":scope > button");
         if (main) main.dataset.hasActive = has ? "true" : "false";
       }
@@ -1381,6 +1903,10 @@
     document.getElementById("shelf-open").addEventListener("click", () => navigatePanel("downloads"));
 
     document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !document.getElementById("x-modal").hidden) {
+        closeXPostModal();
+        return;
+      }
       if (event.key === "/" && document.activeElement !== input && !event.ctrlKey && !event.metaKey && !event.altKey) {
         event.preventDefault();
         input.focus();
@@ -1400,6 +1926,7 @@
     });
 
     function renderLocation() {
+      closeXPostModal();
       if (controller) controller.abort();
       controller = null;
       const params = new URLSearchParams(location.search);
